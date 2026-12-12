@@ -24,7 +24,7 @@ Vodka NoMesh translates mesh shader work into compute and raster passes for Dire
 | Area | Contributions we especially need |
 | --- | --- |
 | AMD & older NVIDIA GPUs | RX 5600/5700 XT and GTX 10-series compatibility, device hangs, crashes and long-session stability |
-| Even older GPUs | Help bring support to AMD Polaris (RX 470/480/570/580/590), Vega and other older GPUs where technically feasible. Hardware testing and compatibility patches are especially welcome. |
+| Even older GPUs | Help bring support to AMD Polaris (RX 470/480/570/580/590), Vega (RX Vega 56/64 and Radeon VII), and other older GPUs where technically feasible. Hardware testing and compatibility patches are especially welcome. |
 | Rendering correctness | Purple map artifacts, rendering anomalies, lighting, shadows, reflections and missing geometry |
 | Performance | CPU/GPU profiling, shader translation, memory management, stutter and 1% lows |
 | Upscaling & frame generation | XeSS/FSR compatibility, ghosting and frame pacing |
