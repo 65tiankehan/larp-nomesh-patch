@@ -13,6 +13,32 @@ Vodka NoMesh translates mesh shader work into compute and raster passes for Dire
 
 > **v0.7.1 was withdrawn** after reports of crashes and rendering regressions. I released it without enough gameplay testing, and I’m sorry for the time you spent troubleshooting. Please keep your saves and shader cache when changing versions.
 
+## ❤️ Contributors wanted — PRs are welcome!
+
+**Help make older GPUs playable.** This is a community-driven, AI-assisted project, and I would love to see more people contribute code, not just report bugs. My only current gameplay test GPU is a Tesla V100, so a fix tested on your own AMD or GTX card can make a real difference.
+
+[**Find an issue to work on**](https://github.com/cgz12345/larp-nomesh-patch/issues) · [**Fork this project**](https://github.com/cgz12345/larp-nomesh-patch/fork) · [**Open a pull request**](https://github.com/cgz12345/larp-nomesh-patch/compare) · [Build from source](#build-from-source)
+
+### Where your help matters most
+
+| Area | Contributions we especially need |
+| --- | --- |
+| AMD & older NVIDIA GPUs | RX 5600/5700 XT and GTX 10-series compatibility, device hangs, crashes and long-session stability |
+| Rendering correctness | Purple map artifacts, phone UI, lighting, shadows, reflections and missing geometry |
+| Performance | CPU/GPU profiling, shader translation, memory management, stutter and 1% lows |
+| Upscaling & frame generation | XeSS/FSR compatibility, ghosting and frame pacing |
+| First-time contributors | Reproduction scripts, regression tests, build fixes and better documentation |
+
+### Your first PR
+
+1. Fork the repository and create a branch from `vodka-patch` (or `larp-patch` for LARP-specific changes).
+2. Pick an open issue, investigate it, and make a focused change. For Vodka, keep the reproducible changes in `vodka-port/` and the integration tooling rather than committing the generated source tree.
+3. Open a PR, link the issue, explain the suspected cause and what you changed. Include your GPU, driver, before/after results and what you have or have not tested.
+
+**Small PRs and draft PRs are welcome.** You do not need to solve the entire problem before sharing useful work. AI-assisted contributions are welcome too (Codex, Claude Code, Cursor, etc.); please review the changes and be transparent about unverified behavior. If you cannot code, a reliable reproduction or hardware A/B test is also valuable.
+
+For a starting point, see [AGENTS.md](AGENTS.md) and the [build instructions](#build-from-source). Submit source changes only, not game binaries, assets or compiled shader caches. Contributions will be reviewed, and accepted work will be credited to its authors.
+
 ## First launch
 
 Extract the whole ZIP into a new writable folder. Keep the DLLs and shader folders together. Use the same launcher and cache for preparation and play.
