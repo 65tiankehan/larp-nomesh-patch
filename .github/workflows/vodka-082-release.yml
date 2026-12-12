@@ -26,12 +26,14 @@ jobs:
           git -C vodka-base checkout --detach FETCH_HEAD
           python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Fetch SDK and run focused regression tests
+      - name: Fetch SDK
+        working-directory: vodka-integration
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
+      - name: Run focused regression tests and build
         working-directory: vodka-integration
         shell: pwsh
         run: |
-          ./tools/fetch-ffx.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:VODKA_BUILD_ID = "$($env:GITHUB_SHA.Substring(0,12))-amd-compile"
           cargo test --locked --release -p larp-gpu --lib compiler_guard::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
