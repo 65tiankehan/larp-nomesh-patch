@@ -1,4 +1,8 @@
-# larp-nomesh-patch
+# Vodka NoMesh
+
+This is the **vodka-patch** branch. See [v0.8.0 setup and recommended settings](docs/releases/v0.8.0.md). For the original LARP builds, use [larp-patch](https://github.com/cgz12345/larp-nomesh-patch/tree/larp-patch).
+
+## LARP project background
 
 > **Formerly `darner-nomesh-patch`** — renamed to reflect our active upstream target **[LARP](https://git.gtahub.st/gamingwithhomie69/larp)**. Old links redirect here automatically.
 
