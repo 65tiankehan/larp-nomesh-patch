@@ -1,8 +1,7 @@
 diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
-index afc8bfd..98a793d 100644
 --- a/crates/larp-game/src/settings.rs
 +++ b/crates/larp-game/src/settings.rs
-@@ -293,7 +293,7 @@ impl Setting {
+@@ -293,7 +293,7 @@
      /// variable: the output size, which the launcher passes through
      /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
      pub const fn at_launch(&self) -> bool {
@@ -12,10 +11,9 @@ index afc8bfd..98a793d 100644
  }
  
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
-index 26d42fb..c98246f 100644
 --- a/crates/larp-gpu/src/ambient.rs
 +++ b/crates/larp-gpu/src/ambient.rs
-@@ -501,6 +501,7 @@ float3 limit_probe_light(float3 was, float3 found, float ceiling, uint no_ray) {
+@@ -501,6 +501,7 @@
  
  float3 mix_specular(float3 found, float3 sky, float share) {
      found = finite3(found) ? max(found, 0.0) : 0.0;
@@ -23,7 +21,7 @@ index 26d42fb..c98246f 100644
      sky = min(cap_luma(sky, dot(found, LUMA)), found);
      return lerp(found, sky, saturate(share));
  }
-@@ -558,12 +559,16 @@ float3 stable_miss(float4 room, float4 recent, float share) {
+@@ -558,12 +559,16 @@
  }
  
  float turn_hold(float previous, float before, float recent, float seconds, float alignment, float moved, bool continuous) {
@@ -40,7 +38,7 @@ index 26d42fb..c98246f 100644
  }
  
  float visible_turn_hold() {
-@@ -1284,7 +1289,7 @@ float3 unpack(uint v) {
+@@ -1284,7 +1289,7 @@
      return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * scale;
  }
  uint pack(float3 c) {
@@ -49,7 +47,7 @@ index 26d42fb..c98246f 100644
      float top = max(c.r, max(c.g, c.b));
  #ifdef FAST_RESOLVE
      uint e = uint(clamp(int((asuint(top) >> 23) & 255u) - 111, 0, 31));
-@@ -1539,11 +1544,20 @@ unsafe impl Send for Pass {}
+@@ -1539,11 +1544,20 @@
  // SAFETY: as above.
  unsafe impl Sync for Pass {}
  
@@ -72,10 +70,9 @@ index 26d42fb..c98246f 100644
              s!("cs_5_1"),
          )?;
 diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
-index 5a85b7a..bd77c8f 100644
 --- a/crates/larp-gpu/src/dlss.rs
 +++ b/crates/larp-gpu/src/dlss.rs
-@@ -1540,7 +1540,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+@@ -1540,7 +1540,7 @@
      let reactive = resource(0xD8);
      let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
      let mut jitter = title_jitter;
@@ -84,7 +81,7 @@ index 5a85b7a..bd77c8f 100644
          jitter = [-jitter[0], -jitter[1]];
      }
      let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
-@@ -1642,7 +1642,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+@@ -1642,7 +1642,7 @@
                      render,
                      upscale,
                      vectors_scale: scale,
@@ -94,10 +91,9 @@ index 5a85b7a..bd77c8f 100644
                      planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                      fov: read(desc, 0x1A4),
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index a98aa50..e3d1d56 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
-@@ -661,7 +661,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32))
+@@ -661,7 +661,7 @@
  }
  
  /// A texture of ours like `desc`, in `state`.
@@ -106,7 +102,7 @@ index a98aa50..e3d1d56 100644
      let host = crate::host::host()?;
      let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
      let mut made: Option<ID3D12Resource> = None;
-@@ -1099,6 +1099,8 @@ struct Presenting {
+@@ -1099,6 +1099,8 @@
      /// The time between the title's last two presents.
      step: Duration,
      failures: u32,
@@ -115,7 +111,7 @@ index a98aa50..e3d1d56 100644
  }
  
  // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
-@@ -1179,6 +1181,7 @@ impl Presenting {
+@@ -1179,6 +1181,7 @@
              anew: true,
              step: Duration::from_micros(33_333),
              failures: 0,
@@ -123,7 +119,7 @@ index a98aa50..e3d1d56 100644
          })
      }
  
-@@ -1389,6 +1392,47 @@ impl Presenting {
+@@ -1389,6 +1392,47 @@
      }
  }
  
@@ -171,7 +167,7 @@ index a98aa50..e3d1d56 100644
  /// Makes FSR's context for `made`.
  fn make_feature(made: Made) -> Option<Feature> {
      let _zone = larp_tracy::zone!("frame generation: make the feature");
-@@ -1536,6 +1580,7 @@ pub(crate) fn present(
+@@ -1536,6 +1580,7 @@
      format: DXGI_FORMAT,
      plain: bool,
  ) -> bool {
@@ -179,7 +175,7 @@ index a98aa50..e3d1d56 100644
      if crate::xefg::presents() {
          // Intel's swap chain generates (`crate::xefg`): one generator at a time.
          return false;
-@@ -1656,6 +1701,9 @@ pub(crate) fn present(
+@@ -1656,6 +1701,9 @@
      let mut failure: Option<String> = None;
      let swap_chain = p.swap_chain.as_raw();
      let frame_ms = p.step.as_secs_f32() * 1000.0;
@@ -189,7 +185,7 @@ index a98aa50..e3d1d56 100644
      let mut mvfg_retired = Vec::new();
      let ran = p.run(host, |list| {
          if feature.is_none() {
-@@ -1694,45 +1742,86 @@ pub(crate) fn present(
+@@ -1694,45 +1742,86 @@
                      .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                      .collect();
                  list.ResourceBarrier(&to_write);
@@ -226,24 +222,7 @@ index a98aa50..e3d1d56 100644
 -                    up,
 -                    right,
 -                    forward,
--                };
-                 failure = match &feature.context {
--                    FeatureContext::Fsr(context) => context.generate(list, &frame).err(),
--                    FeatureContext::Mvfg(context) => context.generate(list, &crate::mvfg::Frame {
--                        depth: &inputs.copies.depth,
--                        vectors: &inputs.copies.vectors,
--                        picture: &pictures.kept,
--                        outputs: &pictures.generated,
--                        size, format,
--                        render: inputs.render,
--                        vectors_size: inputs.vectors_size,
--                        vectors_scale: inputs.vectors_scale,
--                        jitter: inputs.jitter,
--                        vectors_jittered: inputs.vectors_jittered,
--                        planes: inputs.planes,
--                        depth_inverted: inputs.depth_inverted,
--                        reset,
--                    }, &mut mvfg_retired).err(),
++                failure = match &feature.context {
 +                    FeatureContext::Fsr(context) => {
 +                        let ditto_bare = bare.filter(|_| context.library() == crate::ffx::Library::Ditto);
 +                        let distortion = if context.patched.disocclusion {
@@ -302,6 +281,24 @@ index a98aa50..e3d1d56 100644
 +                        err
 +                    }
                  };
+-                failure = match &feature.context {
+-                    FeatureContext::Fsr(context) => context.generate(list, &frame).err(),
+-                    FeatureContext::Mvfg(context) => context.generate(list, &crate::mvfg::Frame {
+-                        depth: &inputs.copies.depth,
+-                        vectors: &inputs.copies.vectors,
+-                        picture: &pictures.kept,
+-                        outputs: &pictures.generated,
+-                        size, format,
+-                        render: inputs.render,
+-                        vectors_size: inputs.vectors_size,
+-                        vectors_scale: inputs.vectors_scale,
+-                        jitter: inputs.jitter,
+-                        vectors_jittered: inputs.vectors_jittered,
+-                        planes: inputs.planes,
+-                        depth_inverted: inputs.depth_inverted,
+-                        reset,
+-                    }, &mut mvfg_retired).err(),
+-                };
 +                if let Some(hudless) = &hudless {
 +                    list.ResourceBarrier(&[transition(
 +                        hudless,
@@ -312,7 +309,7 @@ index a98aa50..e3d1d56 100644
                  let to_show: Vec<_> = pictures
                      .generated
                      .iter()
-@@ -1744,7 +1833,8 @@ pub(crate) fn present(
+@@ -1744,7 +1833,8 @@
          }
      });
      // What the list names, until it has run.
@@ -323,10 +320,9 @@ index a98aa50..e3d1d56 100644
          Some(Some(new)) => {
              if let Some(old) = p.feature.replace(new) {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index f1d16c7..7797a8b 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
-@@ -3854,7 +3854,7 @@ impl State {
+@@ -3854,7 +3854,7 @@
          let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
              return false;
          };
@@ -335,7 +331,7 @@ index f1d16c7..7797a8b 100644
              once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
              return false;
          }
-@@ -5987,9 +5987,14 @@ impl State {
+@@ -5987,9 +5987,14 @@
              x
          };
          // Emulated mesh path (direct DispatchMesh / DispatchMeshX).
@@ -353,7 +349,7 @@ index f1d16c7..7797a8b 100644
              let p = self.quad_pipeline(p);
              if p.mesh_emu.is_some() {
                  if self.is_shadow_mesh_pass() {
-@@ -6002,6 +6007,9 @@ impl State {
+@@ -6002,6 +6007,9 @@
                  self.queried(list, ran);
                  return;
              }
@@ -363,7 +359,7 @@ index f1d16c7..7797a8b 100644
          }
          list.flush_mesh_emu();
          #[cfg(feature = "diagnostics")]
-@@ -8754,6 +8762,22 @@ impl State {
+@@ -8754,6 +8762,22 @@
          out
      }
  
@@ -386,7 +382,7 @@ index f1d16c7..7797a8b 100644
      pub(crate) fn draw(
          &mut self,
          list: &HostList,
-@@ -8767,6 +8791,9 @@ impl State {
+@@ -8767,6 +8791,9 @@
          }
          #[cfg(feature = "diagnostics")]
          self.trace("draw", vertices, first);
@@ -396,7 +392,7 @@ index f1d16c7..7797a8b 100644
          let ready = self.prepare(list, false);
          // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
          // triangle list without VB expansion; GS rectangle pipelines draw the
-@@ -8953,6 +8980,9 @@ impl State {
+@@ -8953,6 +8980,9 @@
          }
          #[cfg(feature = "diagnostics")]
          self.trace("indexed", indices, first);
@@ -407,10 +403,9 @@ index f1d16c7..7797a8b 100644
          // expanded directly for zero-GS vertex replacements (which take no VB/IB).
          let rect_mode = self.rect_mode();
 diff --git a/crates/larp-gpu/src/fsrfg.rs b/crates/larp-gpu/src/fsrfg.rs
-index 58eebcc..fba473d 100644
 --- a/crates/larp-gpu/src/fsrfg.rs
 +++ b/crates/larp-gpu/src/fsrfg.rs
-@@ -90,6 +90,15 @@ struct Configure {
+@@ -90,6 +90,15 @@
      frame: u64,
  }
  
@@ -426,7 +421,7 @@ index 58eebcc..fba473d 100644
  /// `ffxDispatchDescFrameGenerationPrepareV2`.
  #[repr(C)]
  struct Prepare {
-@@ -197,6 +206,8 @@ pub(crate) struct Context {
+@@ -197,6 +206,8 @@
      pub(crate) provider: String,
      /// The card memory it took, in bytes (0: not said).
      pub(crate) memory: u64,
@@ -435,7 +430,7 @@ index 58eebcc..fba473d 100644
  }
  
  // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
-@@ -248,9 +259,16 @@ pub(crate) struct Frame<'a> {
+@@ -248,9 +259,16 @@
      pub up: [f32; 3],
      pub right: [f32; 3],
      pub forward: [f32; 3],
@@ -452,7 +447,7 @@ index 58eebcc..fba473d 100644
      /// A context for pictures of `size` and `format`, from inputs of
      /// `render` at most, with creation `flags` ([`flags`]).
      pub(crate) fn make(library: ffx::Library, size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
-@@ -268,7 +286,13 @@ impl Context {
+@@ -268,7 +286,13 @@
          let mut handle: ffx::Context = std::ptr::null_mut();
          // SAFETY: a chain of descriptions that live until the call returns;
          // no allocation callbacks.
@@ -467,7 +462,7 @@ index 58eebcc..fba473d 100644
          if result != OK || handle.is_null() {
              return Err(format!("the context could not be made (FidelityFX {result})"));
          }
-@@ -277,7 +301,15 @@ impl Context {
+@@ -277,7 +301,15 @@
          let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
          // SAFETY: a context the runtime made; it writes the usage.
          let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
@@ -484,7 +479,7 @@ index 58eebcc..fba473d 100644
      }
  
      /// Records the generation of the frame before `f`'s picture on `list`;
-@@ -287,7 +319,11 @@ impl Context {
+@@ -287,7 +319,11 @@
          let frame = self.next.fetch_add(1, Relaxed);
          let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
          let mut handle = self.handle;
@@ -497,7 +492,7 @@ index 58eebcc..fba473d 100644
              header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
              swap_chain: f.swap_chain,
              present_callback: std::ptr::null(),
-@@ -296,14 +332,17 @@ impl Context {
+@@ -296,14 +332,17 @@
              generation_callback_context: std::ptr::null_mut(),
              enabled: true,
              allow_async: false,
@@ -519,10 +514,9 @@ index 58eebcc..fba473d 100644
          if result != OK {
              return Err(format!("configuring returned FidelityFX {result}"));
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index b3e9afa..d620aad 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -2485,6 +2485,8 @@ pub(crate) struct HostList {
+@@ -2485,6 +2485,8 @@
      /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
      /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
      mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
@@ -531,7 +525,7 @@ index b3e9afa..d620aad 100644
  }
  
  /// An allocator and a closed list of their own (the card copies' lists,
-@@ -7524,6 +7526,7 @@ impl Host {
+@@ -7524,6 +7526,7 @@
                  mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                  ambient_used: std::sync::atomic::AtomicBool::new(false),
                  mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
@@ -539,7 +533,7 @@ index b3e9afa..d620aad 100644
              })
          }
      }
-@@ -10994,6 +10997,7 @@ impl Host {
+@@ -10994,6 +10997,7 @@
              // Its deferred work and the value-write group still count.
              if !send_title_list {
                  crate::allocators::skipped();
@@ -547,7 +541,7 @@ index b3e9afa..d620aad 100644
              } else {
                  #[cfg(feature = "diagnostics")]
                  if list.untouched() {
-@@ -11003,6 +11007,7 @@ impl Host {
+@@ -11003,6 +11007,7 @@
                  // leave are the textures' from here.
                  list.layouts_submitted();
                  lists.push(Some((*list.list).clone()));
@@ -555,7 +549,7 @@ index b3e9afa..d620aad 100644
              }
              if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                  title_tail = Some(*list);
-@@ -12332,6 +12337,7 @@ impl HostList {
+@@ -12332,6 +12337,7 @@
          self.ambient_used.store(false, Ordering::Relaxed);
          self.mesh_emu_holding.store(false, Ordering::Relaxed);
          self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
@@ -563,7 +557,7 @@ index b3e9afa..d620aad 100644
          let dirty = self.dirty.swap(0, Ordering::Relaxed);
          if dirty & DIRTY_SYNCED_TWIN != 0 {
              *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
-@@ -12619,6 +12625,25 @@ impl HostList {
+@@ -12619,6 +12625,25 @@
      /// The host layout of flattened subresource `subresource` of `copy` at
      /// this point of the list's recording: the submitted layout with this
      /// list's own barrier entries covering `subresource` applied in order.
@@ -589,7 +583,7 @@ index b3e9afa..d620aad 100644
      pub(crate) fn layout_of_now(
          &self,
          copy: &std::sync::Arc<crate::resource::HostTexture>,
-@@ -14851,7 +14876,7 @@ impl Host {
+@@ -14851,7 +14876,7 @@
  
  /// The swap chain formats a presented texture can be copied into: its own
  /// family's.
@@ -598,7 +592,7 @@ index b3e9afa..d620aad 100644
      Some(match format.0 {
          27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
          87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
-@@ -15455,7 +15480,7 @@ impl Meter {
+@@ -15455,7 +15480,7 @@
              self.caption = Some(buffer);
          }
          let Some(caption) = &self.caption else { return };
@@ -609,7 +603,6 @@ index b3e9afa..d620aad 100644
          // Setting the text waits for the window's thread (a title thread,
 diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
 new file mode 100644
-index 0000000..4e308b3
 --- /dev/null
 +++ b/crates/larp-gpu/src/hudless.rs
 @@ -0,0 +1,345 @@
@@ -959,10 +952,9 @@ index 0000000..4e308b3
 +    first.map(|c| c.texture)
 +}
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 74f212d..67f8a90 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -56,7 +56,9 @@ pub mod tableslots;
+@@ -56,7 +56,9 @@
  pub mod bvh;
  pub mod dlss;
  pub mod dlssfg;
@@ -973,10 +965,9 @@ index 74f212d..67f8a90 100644
  pub(crate) mod mip_bias;
  pub mod ffx;
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
-index 66fa01b..7d26ea6 100644
 --- a/crates/larp-gpu/src/list.rs
 +++ b/crates/larp-gpu/src/list.rs
-@@ -968,7 +968,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+@@ -968,7 +968,9 @@
          // SAFETY: the title passes one of our lists, and neither records
          // into it nor submits it during its reset.
          let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -988,10 +979,9 @@ index 66fa01b..7d26ea6 100644
          list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
          list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
 diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index b70aaf0..d492c26 100644
 --- a/crates/larp-gpu/src/pipeline/make.rs
 +++ b/crates/larp-gpu/src/pipeline/make.rs
-@@ -1354,8 +1354,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+@@ -1354,8 +1354,22 @@
  /// says what it draws to. In one run 382 of the 451 pipelines with a
  /// variant drew to the two six-target sets, which 6,924 of the listed
  /// creations do.
@@ -1015,7 +1005,7 @@ index b70aaf0..d492c26 100644
      let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
          let began = Instant::now();
          // Before any listed pipeline is queued: those it names with a blob on
-@@ -1388,16 +1402,20 @@ fn listed() {
+@@ -1388,16 +1402,20 @@
                  p.mark_preload_drawn();
                  drawn_marked += 1;
              }
@@ -1040,7 +1030,7 @@ index b70aaf0..d492c26 100644
              }
          }
          tracing::info!(
-@@ -1457,6 +1475,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
+@@ -1457,6 +1475,9 @@
  /// returns at once; in a first run the title stands on its loading screen
  /// until the batch is made, the count at the top ([`progress`]).
  pub fn wait_until_all_made() {
@@ -1050,7 +1040,7 @@ index b70aaf0..d492c26 100644
      let began = Instant::now();
      let waiting = WAITING.load(Ordering::Relaxed);
      feeder();
-@@ -2006,8 +2027,9 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
+@@ -2006,8 +2027,9 @@
  }
  
  fn compilation_pressure(previous: bool, physical: Option<u64>, commit: Option<u64>) -> bool {
@@ -1063,10 +1053,9 @@ index b70aaf0..d492c26 100644
  
  fn background_allowed(worker: usize) -> bool {
 diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
-index 53c1260..e0405c9 100644
 --- a/crates/larp-shader/src/emit/bitcode.rs
 +++ b/crates/larp-shader/src/emit/bitcode.rs
-@@ -1485,12 +1485,10 @@ impl Module {
+@@ -1485,12 +1485,10 @@
                  };
                  match &inst.op {
                      Op::Bin(op, a, b) => {
@@ -1082,7 +1071,7 @@ index 53c1260..e0405c9 100644
                          let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                          if self.fast_fp
                              && !strict_fp[i as usize]
-@@ -1498,7 +1496,7 @@ impl Module {
+@@ -1498,7 +1496,7 @@
                              && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                              && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                          {
@@ -1092,10 +1081,9 @@ index 53c1260..e0405c9 100644
                              w.record(2, &[rel(*a), rel(*b), *op as u64]);
                          }
 diff --git a/crates/larp-shader/src/emit/interphigh.rs b/crates/larp-shader/src/emit/interphigh.rs
-index 3d282c9..fea7859 100644
 --- a/crates/larp-shader/src/emit/interphigh.rs
 +++ b/crates/larp-shader/src/emit/interphigh.rs
-@@ -48,7 +48,7 @@ impl InterpHigh {
+@@ -48,7 +48,7 @@
  /// the value when it is none of the known ones (then off).
  fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
      let Some(v) = v else {
@@ -1104,7 +1092,7 @@ index 3d282c9..fea7859 100644
      };
      let v = v.trim().to_ascii_lowercase();
      match v.as_str() {
-@@ -167,8 +167,8 @@ mod tests {
+@@ -167,8 +167,8 @@
      use super::{InterpHigh, parse};
  
      #[test]
@@ -1116,10 +1104,9 @@ index 3d282c9..fea7859 100644
          assert_eq!(parse(Some("off")).0, InterpHigh::Off);
          assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
 diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
-index 0bda64c..1c44e4b 100644
 --- a/crates/larp-shader/src/emit/mod.rs
 +++ b/crates/larp-shader/src/emit/mod.rs
-@@ -338,14 +338,14 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
+@@ -338,14 +338,14 @@
              None => v.parse().ok(),
          });
      let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
@@ -1138,7 +1125,7 @@ index 0bda64c..1c44e4b 100644
      assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
      assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
      assert_eq!(parse_shader_opt(Some("0")), 0);
-@@ -354,9 +354,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
+@@ -354,9 +354,9 @@
  
  #[cfg(test)]
  #[test]
