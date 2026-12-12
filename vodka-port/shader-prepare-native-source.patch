@@ -1,0 +1,549 @@
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -929,8 +929,8 @@
+     let cache_dir = cfg.cache_subdir("shaders")?;
+     larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
+     shader_replace::open().map_err(anyhow::Error::msg)?;
+-    larp_hle::modules::d3d12x::prepare_host_for_cache();
+-    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
++    let runtime = larp_gpu::pipeline::offline_host().map_err(anyhow::Error::msg)?;
++    let device = pipelines.then(|| (runtime, host::stub_ps()));
+ 
+     println!("cache_dir    {}", cache_dir.display());
+     println!(
+@@ -962,6 +962,8 @@
+     let done = AtomicUsize::new(0);
+     let ok_count = AtomicUsize::new(0);
+     let pipe_count = AtomicUsize::new(0);
++    let pipe_failed = AtomicUsize::new(0);
++    let trace_native = std::env::var_os("LARP_TRACE_SHADER_PREPARE").is_some();
+     let skip_count = AtomicUsize::new(0);
+     let progress_lock = Mutex::new(());
+ 
+@@ -973,15 +975,26 @@
+                     Ok(shader) => {
+                         ok_count.fetch_add(1, Ordering::Relaxed);
+                         if let Some((h, stub_ps)) = device {
++                            let hash = trace_native.then(|| blake3::hash(bytes));
++                            if let Some(hash) = hash {
++                                eprintln!("PREPARE_NATIVE {hash} {:?} mesh_emu={}", shader.stage, shader.mesh_emu.is_some());
++                            }
+                             let made = match shader.stage {
+                                 HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
++                                HwStage::Ms if shader.mesh_emu.is_some() => larp_gpu::pipeline::warm_mesh_compute(&shader),
+                                 HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+                                 HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+                                 _ => host::stub_vs(&shader)
+                                     .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+                             };
+-                            if made.is_ok() {
+-                                pipe_count.fetch_add(1, Ordering::Relaxed);
++                            match made {
++                                Ok(()) => { pipe_count.fetch_add(1, Ordering::Relaxed); }
++                                Err(error) => {
++                                    let n = pipe_failed.fetch_add(1, Ordering::Relaxed);
++                                    if n < 16 || trace_native {
++                                        eprintln!("PIPELINE_FAILED {} {:?}: {error}", blake3::hash(bytes), shader.stage);
++                                    }
++                                }
+                             }
+                         }
+                     }
+@@ -1016,11 +1029,15 @@
+         let _ = std::io::stdout().flush();
+     }
+ 
++    if pipelines {
++        larp_gpu::pipeline::save_pipeline_cache();
++    }
+     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
+     println!(
+-        "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
++        "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} pipeline checks failed, {} skipped)",
+         ok_count.load(Ordering::Relaxed),
+         pipe_count.load(Ordering::Relaxed),
++        pipe_failed.load(Ordering::Relaxed),
+         skip_count.load(Ordering::Relaxed),
+     );
+     Ok(())
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1294,6 +1294,16 @@
+     make::wait_until_all_made();
+ }
+ 
++pub fn offline_host() -> Result<larp_shader::emit::host::Host, String> {
++    let host = crate::host::host().ok_or("no runtime D3D12 device")?;
++    crate::descriptor::host::probe_view_limit();
++    Ok(larp_shader::emit::host::Host { device: host.device.clone() })
++}
++
++pub fn warm_mesh_compute(shader: &larp_shader::emit::HostShader) -> Result<(), String> {
++    host::warm_mesh_compute(shader)
++}
++
+ /// How many of `max` threads compiling host pipelines may compile at once
+ /// with the host's commit headroom now (`make::effective_compile_slots`):
+ /// for an offline warm of the cache, by the same line a run's bulk
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -845,6 +845,271 @@
+     None
+ }
+ 
++fn mesh_stage_root(
++    t: &larp_shader::emit::HostShader,
++    visibility: D3D12_SHADER_VISIBILITY,
++    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
++    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
++    samplers: &mut Vec<D3D12_STATIC_SAMPLER_DESC>,
++    user_data: &mut Option<(u32, u32)>,
++    root_cbvs: &mut Vec<(u8, u32)>,
++    root_srvs: &mut Vec<(u8, u32)>,
++    root_uavs: &mut Vec<(u8, u32)>,
++) {
++    let dwords = t.user_data_dwords();
++    if dwords > 0 {
++        *user_data = Some((params.len() as u32, dwords));
++        params.push(D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Constants: D3D12_ROOT_CONSTANTS {
++                    ShaderRegister: 0,
++                    RegisterSpace: USER_DATA_SPACE,
++                    Num32BitValues: dwords,
++                },
++            },
++            ShaderVisibility: visibility,
++        });
++    }
++    for (slots, kind, out) in [
++        (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, root_cbvs),
++        (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, root_srvs),
++        (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, root_uavs),
++    ] {
++        for &slot in slots {
++            let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
++            let tabled = if uav {
++                !(slot == larp_shader::emit::SLOT_FAULTS
++                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
++                    || crate::rt::is_positions_slot(slot))
++            } else {
++                kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
++            };
++            if tabled {
++                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
++                    RangeType: if uav {
++                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
++                    } else {
++                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
++                    },
++                    NumDescriptors: 1,
++                    BaseShaderRegister: u32::from(slot),
++                    RegisterSpace: ROOT_CBV_SPACE,
++                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
++                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
++                    OffsetInDescriptorsFromTableStart: 0,
++                }));
++                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just appended");
++                out.push((slot, params.len() as u32));
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
++                            NumDescriptorRanges: 1,
++                            pDescriptorRanges: range,
++                        },
++                    },
++                    ShaderVisibility: visibility,
++                });
++                continue;
++            }
++            out.push((slot, params.len() as u32));
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: kind,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                        ShaderRegister: u32::from(slot),
++                        RegisterSpace: ROOT_CBV_SPACE,
++                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                    },
++                },
++                ShaderVisibility: visibility,
++            });
++        }
++    }
++    for (n, s) in t.static_samplers.iter().enumerate() {
++        samplers.push(D3D12_STATIC_SAMPLER_DESC {
++            Filter: D3D12_FILTER(s.filter as i32),
++            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
++            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
++            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
++            MipLODBias: s.mip_lod_bias,
++            MaxAnisotropy: s.max_anisotropy,
++            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
++            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
++            MinLOD: s.min_lod,
++            MaxLOD: s.max_lod,
++            ShaderRegister: n as u32,
++            RegisterSpace: SAMPLER_SPACE,
++            ShaderVisibility: visibility,
++        });
++    }
++}
++
++fn mesh_compute_extras(params: &mut Vec<D3D12_ROOT_PARAMETER1>, emu: &larp_shader::emit::MeshEmu) -> (u32, Option<u32>, Option<u32>) {
++    let cs_uav_param = params.len() as u32;
++    params.push(D3D12_ROOT_PARAMETER1 {
++        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++        Anonymous: D3D12_ROOT_PARAMETER1_0 {
++            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                ShaderRegister: 0,
++                RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
++                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++            },
++        },
++        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++    });
++    let (cs_base_param, cs_map_param) = if emu.reads_group_id {
++        let bp = params.len() as u32;
++        params.push(D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Constants: D3D12_ROOT_CONSTANTS {
++                    ShaderRegister: 0,
++                    RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
++                    Num32BitValues: 1,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        });
++        let mp = params.len() as u32;
++        params.push(D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                    ShaderRegister: 0,
++                    RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
++                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        });
++        (Some(bp), Some(mp))
++    } else {
++        (None, None)
++    };
++    (cs_uav_param, cs_base_param, cs_map_param)
++}
++
++pub(super) fn warm_mesh_compute(shader: &larp_shader::emit::HostShader) -> Result<(), String> {
++    let host = host().ok_or("no runtime D3D12 device")?;
++    warm_mesh_compute_on(&host.device, shader)
++}
++
++fn warm_mesh_compute_on(device: &ID3D12Device, shader: &larp_shader::emit::HostShader) -> Result<(), String> {
++    let emu = shader.mesh_emu.as_ref().ok_or("not an emulated mesh shader")?;
++    let mut params = Vec::new();
++    let mut ranges = Vec::new();
++    let mut samplers = Vec::new();
++    mesh_stage_root(
++        shader, D3D12_SHADER_VISIBILITY_ALL, &mut params, &mut ranges, &mut samplers,
++        &mut None, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(),
++    );
++    mesh_compute_extras(&mut params, emu);
++    let (root, blob) = root_signature(device, &params, &samplers, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED).map_err(|e| e.to_string())?;
++    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
++        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.dxil.as_ptr().cast(), BytecodeLength: shader.dxil.len() },
++        ..Default::default()
++    };
++    let name = super::blobs::name("mesh-emu-cs", &blob, &[&shader.dxil], "");
++    super::blobs::pipeline(&name, "mesh-emu-cs", |cached| unsafe {
++        device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
++    }).map(drop).map_err(|e| e.to_string())
++}
++
++fn mesh_replacement_retry(code: windows::core::HRESULT) -> bool {
++    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
++    code == E_FAIL || code == E_INVALIDARG
++}
++
++#[test]
++#[ignore = "requires DXC-generated DXIL and Windows D3D12 WARP"]
++fn native_mesh_prepare_reproduces_stage_mismatch_on_warp() {
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
++    let device = unsafe {
++        let mut debug: Option<ID3D12Debug> = None;
++        if D3D12GetDebugInterface(&mut debug).is_ok() {
++            if let Some(debug) = debug { debug.EnableDebugLayer(); }
++        }
++        let factory = CreateDXGIFactory1::<IDXGIFactory4>().expect("DXGI factory");
++        let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
++        let mut device: Option<ID3D12Device> = None;
++        D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
++        device.expect("WARP device")
++    };
++    let old = larp_shader::emit::host::Host { device: device.clone() };
++    let fixture = std::path::PathBuf::from(std::env::var_os("LARP_MESH_PREPARE_FIXTURE").expect("fixture path"));
++    for reads_group_id in [false, true] {
++        let path = fixture.join(if reads_group_id { "mesh-group.dxil" } else { "mesh-basic.dxil" });
++        let mut shader = larp_shader::emit::host::stub_ps();
++        shader.stage = larp_shader::HwStage::Ms;
++        shader.dxil = std::fs::read(path).expect("DXC compute fixture");
++        shader.mesh_emu = Some(larp_shader::emit::MeshEmu {
++            threads: 32, max_vertices: 3, max_primitives: 1,
++            vertex_dwords: 4, prim_dwords: 0, reads_group_id,
++            vertex_outputs: Vec::new(), prim_outputs: Vec::new(),
++        });
++        let stub_ps = larp_shader::emit::host::stub_ps();
++        let failure = old.mesh_pipeline(&shader, &stub_ps).err().expect("old path must reject compute DXIL as mesh");
++        eprintln!("OLD_PATH_REPRODUCED group={reads_group_id}: {failure}");
++        if let Ok(queue) = device.cast::<ID3D12InfoQueue>() {
++            unsafe { queue.ClearStoredMessages(); }
++        }
++        warm_mesh_compute_on(&device, &shader).expect("fixed native compute PSO must succeed");
++        if let Ok(queue) = device.cast::<ID3D12InfoQueue>() {
++            unsafe {
++                for i in 0..queue.GetNumStoredMessages() {
++                    let mut len = 0usize;
++                    queue.GetMessage(i, None, &mut len).expect("debug message size");
++                    let mut buffer = vec![0u64; len.div_ceil(8)];
++                    let ptr = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
++                    queue.GetMessage(i, Some(ptr), &mut len).expect("debug message");
++                    let severity = (*ptr).Severity;
++                    assert!(severity != D3D12_MESSAGE_SEVERITY_ERROR && severity != D3D12_MESSAGE_SEVERITY_CORRUPTION, "fixed PSO generated D3D12 error");
++                }
++            }
++        }
++        unsafe { device.GetDeviceRemovedReason() }.expect("device must remain healthy");
++        eprintln!("FIXED_PATH_PASSED group={reads_group_id}");
++    }
++}
++
++#[test]
++fn mesh_compute_root_extras_match_group_id_layout() {
++    for reads_group_id in [false, true] {
++        let emu = larp_shader::emit::MeshEmu {
++            threads: 32, max_vertices: 3, max_primitives: 1,
++            vertex_dwords: 4, prim_dwords: 0, reads_group_id,
++            vertex_outputs: Vec::new(), prim_outputs: Vec::new(),
++        };
++        let mut params = Vec::new();
++        let (uav, base, map) = mesh_compute_extras(&mut params, &emu);
++        assert_eq!(uav, 0);
++        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_UAV);
++        if reads_group_id {
++            assert_eq!((base, map), (Some(1), Some(2)));
++            assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
++            assert_eq!(params[2].ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
++            assert_eq!(params.len(), 3);
++        } else {
++            assert_eq!((base, map), (None, None));
++            assert_eq!(params.len(), 1);
++        }
++    }
++}
++
++#[test]
++fn mesh_replacement_retry_does_not_retry_abort_or_device_removed() {
++    use windows::Win32::Foundation::{E_ABORT, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
++    assert!(mesh_replacement_retry(E_FAIL));
++    assert!(mesh_replacement_retry(E_INVALIDARG));
++    assert!(!mesh_replacement_retry(E_ABORT));
++    assert!(!mesh_replacement_retry(E_OUTOFMEMORY));
++    assert!(!mesh_replacement_retry(windows::core::HRESULT(0x887A0005u32 as i32)));
++}
++
+ impl HostPipeline {
+     /// A host pipeline for vertex and pixel shaders with the graphics
+     /// state `g`, or for one compute shader. With `quad`, the quad mask
+@@ -986,94 +1251,10 @@
+                     fallback: fallback && !stage_quad && shader.translated().is_some_and(|t| t.replaced),
+                     plan: Plan::of(translated).into(),
+                 };
+-                let dwords = t.user_data_dwords();
+-                if dwords > 0 {
+-                    stage.user_data = Some((params.len() as u32, dwords));
+-                    params.push(D3D12_ROOT_PARAMETER1 {
+-                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                            Constants: D3D12_ROOT_CONSTANTS {
+-                                ShaderRegister: 0,
+-                                RegisterSpace: USER_DATA_SPACE,
+-                                Num32BitValues: dwords,
+-                            },
+-                        },
+-                        ShaderVisibility: visibility,
+-                    });
+-                }
+-                for (slots, kind, out) in [
+-                    (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
+-                    (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
+-                    (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+-                ] {
+-                    for &slot in slots {
+-                        let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+-                        let tabled = if uav {
+-                            !(slot == larp_shader::emit::SLOT_FAULTS
+-                                || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+-                                || crate::rt::is_positions_slot(slot))
+-                        } else {
+-                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+-                        };
+-                        if tabled {
+-                            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+-                                RangeType: if uav {
+-                                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+-                                } else {
+-                                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+-                                },
+-                                NumDescriptors: 1,
+-                                BaseShaderRegister: u32::from(slot),
+-                                RegisterSpace: ROOT_CBV_SPACE,
+-                                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+-                                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+-                                OffsetInDescriptorsFromTableStart: 0,
+-                            }));
+-                            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+-                            out.push((slot, params.len() as u32));
+-                            params.push(D3D12_ROOT_PARAMETER1 {
+-                                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+-                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+-                                        NumDescriptorRanges: 1,
+-                                        pDescriptorRanges: range,
+-                                    },
+-                                },
+-                                ShaderVisibility: visibility,
+-                            });
+-                            continue;
+-                        }
+-                        out.push((slot, params.len() as u32));
+-                        params.push(D3D12_ROOT_PARAMETER1 {
+-                            ParameterType: kind,
+-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+-                                    ShaderRegister: u32::from(slot),
+-                                    RegisterSpace: ROOT_CBV_SPACE,
+-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+-                                },
+-                            },
+-                            ShaderVisibility: visibility,
+-                        });
+-                    }
+-                }
+-                for (n, s) in t.static_samplers.iter().enumerate() {
+-                    samplers.push(D3D12_STATIC_SAMPLER_DESC {
+-                        Filter: D3D12_FILTER(s.filter as i32),
+-                        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+-                        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+-                        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+-                        MipLODBias: s.mip_lod_bias,
+-                        MaxAnisotropy: s.max_anisotropy,
+-                        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+-                        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+-                        MinLOD: s.min_lod,
+-                        MaxLOD: s.max_lod,
+-                        ShaderRegister: n as u32,
+-                        RegisterSpace: SAMPLER_SPACE,
+-                        ShaderVisibility: visibility,
+-                    });
+-                }
++                mesh_stage_root(
++                    t, visibility, params, ranges, samplers,
++                    &mut stage.user_data, &mut stage.root_cbvs, &mut stage.root_srvs, &mut stage.root_uavs,
++                );
+                 Some(stage)
+             };
+ 
+@@ -1089,51 +1270,14 @@
+                 &mut cs_ranges,
+                 &mut cs_samplers,
+             )?;
+-            let cs_uav_param = cs_params.len() as u32;
+-            cs_params.push(D3D12_ROOT_PARAMETER1 {
+-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+-                        ShaderRegister: 0,
+-                        RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+-                    },
+-                },
+-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+-            });
+-            let (cs_base_param, cs_map_param) = if emu_meta.reads_group_id {
+-                let bp = cs_params.len() as u32;
+-                cs_params.push(D3D12_ROOT_PARAMETER1 {
+-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                        Constants: D3D12_ROOT_CONSTANTS {
+-                            ShaderRegister: 0,
+-                            RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+-                            Num32BitValues: 1,
+-                        },
+-                    },
+-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+-                });
+-                let mp = cs_params.len() as u32;
+-                cs_params.push(D3D12_ROOT_PARAMETER1 {
+-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+-                            ShaderRegister: 0,
+-                            RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+-                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+-                        },
+-                    },
+-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+-                });
+-                (Some(bp), Some(mp))
+-            } else {
+-                (None, None)
+-            };
++            let (cs_uav_param, cs_base_param, cs_map_param) = mesh_compute_extras(&mut cs_params, &emu_meta);
+             let (cs_root, cs_root_blob) = match root_signature(&host.device, &cs_params, &cs_samplers, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) {
+                 Ok(r) => r,
+                 Err(e) => {
+                     tracing::warn!(error = %e, ?shaders, "mesh emulation: CS root signature refused");
++                    if can_fallback && mesh_replacement_retry(e.code()) {
++                        return Self::build(shaders, Some(g), quad, true);
++                    }
+                     return None;
+                 }
+             };
+@@ -1177,6 +1321,9 @@
+                     if e.code() != windows::Win32::Foundation::E_ABORT {
+                         tracing::warn!(error = %e, ?shaders, "mesh emulation: CS PSO refused");
+                         host.log_messages();
++                        if can_fallback && mesh_replacement_retry(e.code()) {
++                            return Self::build(shaders, Some(g), quad, true);
++                        }
+                     }
+                     return None;
+                 }
+@@ -1254,6 +1401,9 @@
+                 Ok(r) => r,
+                 Err(e) => {
+                     tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX root signature refused");
++                    if can_fallback && mesh_replacement_retry(e.code()) {
++                        return Self::build(shaders, Some(g), quad, true);
++                    }
+                     return None;
+                 }
+             };
+@@ -1296,6 +1446,9 @@
+                     if e.code() != windows::Win32::Foundation::E_ABORT {
+                         tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX PSO refused");
+                         host.log_messages();
++                        if can_fallback && mesh_replacement_retry(e.code()) {
++                            return Self::build(shaders, Some(g), quad, true);
++                        }
+                     }
+                     return None;
+                 }

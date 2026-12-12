@@ -31,6 +31,8 @@ $env:LARP_SHADER_REPLACE = Join-Path $PWD 'shader-replace'
 
 If memory is tight, append `--jobs 4`. Keep the cache between sessions.
 
+**Known issue (RX 5700 XT / AMD shader preparation crash):** if the command above fails with `0xC0000005`, try the same command without `--pipelines` to cache translations without driver PSO checks. Keep the cache and report the last console output in [#58](https://github.com/cgz12345/larp-nomesh-patch/issues/58). The PowerShell precompile procedure worked on my V100; success on AMD RDNA1 is not yet confirmed. See the [v0.8.0 known issue](docs/releases/v0.8.0.md#known-issue-shader-compilation-crashes-especially-rx-5700-xt).
+
 ## Recommended settings
 
 On the **Tesla V100 16 GB**, my preferred setup is **1664×936**, **XeSS Balanced** and **XeSS frame generation 2×**. The local run fell back from 1680×1050 to 1664×936. The SDK reported `shown=2` during gameplay. To check your own result, look for `XeSS frame generation: generating` and compare presents per second with pictures shown in the log.

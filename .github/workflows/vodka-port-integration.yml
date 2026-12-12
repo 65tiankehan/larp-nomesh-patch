@@ -12,13 +12,84 @@ on:
       - 'patches/**'
       - '.github/workflows/vodka-port-integration.yml'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Validation mode
+        type: choice
+        options: [shader, full]
+        default: shader
 permissions:
   contents: read
 concurrency:
   group: vodka-port-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  shader-native:
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode == 'shader') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[shader-ci]'))
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Materialize pinned Vodka
+        shell: pwsh
+        run: |
+          git init vodka-base
+          git -C vodka-base config core.autocrlf false
+          git -C vodka-base fetch --depth=1 https://github.com/skuza-oss/vodka.git 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
+          git -C vodka-base checkout --detach FETCH_HEAD
+          python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch hash-checked FSR3 SDK
+        working-directory: vodka-integration
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
+      - name: Compile native DXIL fixtures
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | Sort-Object FullName | Select-Object -Last 1
+          if (-not $dxc) { throw 'DXC is required for this native regression' }
+          $fixture = Join-Path $PWD 'mesh-prepare-fixture'
+          New-Item -ItemType Directory -Force $fixture | Out-Null
+          @'
+          RWByteAddressBuffer meshOutput : register(u0, space3);
+          [numthreads(32,1,1)]
+          void main(uint3 tid : SV_DispatchThreadID) { meshOutput.Store(tid.x*4, tid.x); }
+          '@ | Set-Content -Encoding ascii "$fixture/basic.hlsl"
+          @'
+          RWByteAddressBuffer meshOutput : register(u0, space3);
+          ByteAddressBuffer groupMap : register(t0, space3);
+          cbuffer GroupBase : register(b0, space3) { uint groupBase; };
+          [numthreads(32,1,1)]
+          void main(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+              uint index = groupMap.Load((gid.x+groupBase)*4);
+              meshOutput.Store((index*32+tid.x)*4, tid.x);
+          }
+          '@ | Set-Content -Encoding ascii "$fixture/group.hlsl"
+          & $dxc.FullName -T cs_6_6 -E main -Fo "$fixture/mesh-basic.dxil" "$fixture/basic.hlsl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T cs_6_6 -E main -Fo "$fixture/mesh-group.dxil" "$fixture/group.hlsl"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LARP_MESH_PREPARE_FIXTURE=$fixture" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Reproduce old failure and prove fixed native PSO creation
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib native_mesh_prepare_reproduces_stage_mismatch_on_warp -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib mesh_compute_root_extras_match_group_id_layout
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib mesh_replacement_retry_does_not_retry_abort_or_device_removed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Windows native frontend
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo check --locked -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   prepare:
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode == 'full') || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[shader-ci]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -43,6 +114,7 @@ jobs:
           name: migration-ledger
           path: migration.json
   check:
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode == 'full') || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[shader-ci]'))
     needs: launcher
     runs-on: windows-2025
     timeout-minutes: 55
@@ -182,6 +254,7 @@ jobs:
             migration-*-check.log
 
   launcher:
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode == 'full') || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[shader-ci]'))
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
