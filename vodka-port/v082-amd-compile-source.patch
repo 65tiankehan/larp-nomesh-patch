@@ -1,0 +1,901 @@
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index 6ee9b37..83009f5 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -977,7 +977,7 @@ pub fn prepare_shaders(
+                         if let Some((h, stub_ps)) = device {
+                             let hash = trace_native.then(|| blake3::hash(bytes));
+                             if let Some(hash) = hash {
+-                                eprintln!("PREPARE_NATIVE {hash} {:?} mesh_emu={}", shader.stage, shader.mesh_emu.is_some());
++                                eprintln!("PREPARE_NATIVE_BEGIN {hash} {:?} mesh_emu={} thread={:?}", shader.stage, shader.mesh_emu.is_some(), std::thread::current().id());
+                             }
+                             let made = match shader.stage {
+                                 HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+@@ -987,6 +987,9 @@ pub fn prepare_shaders(
+                                 _ => host::stub_vs(&shader)
+                                     .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+                             };
++                            if let Some(hash) = hash {
++                                eprintln!("PREPARE_NATIVE_END {hash} ok={} thread={:?}", made.is_ok(), std::thread::current().id());
++                            }
+                             match made {
+                                 Ok(()) => { pipe_count.fetch_add(1, Ordering::Relaxed); }
+                                 Err(error) => {
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 683cd64..eec6eff 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -231,6 +231,26 @@ pub(crate) fn label(text: String) {
+     LABEL.with(|l| *l.borrow_mut() = text);
+ }
+ 
++/// Blobs whose loading faulted in the AMD compiler this run
++/// (`make::compiler_guard`): their pipelines are made without them.
++static FORGOTTEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
++
++/// Drops the cached blob `name`: out of the index, and never read again this
++/// run, so the pipeline is made from its shaders and its entry replaced.
++pub(super) fn forget_faulted(name: &str) {
++    invalidate_indexed(name);
++    FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(name.to_owned());
++}
++
++fn forgotten(name: &str) -> bool {
++    FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(name))
++}
++
++/// A guarded driver call never returns to drop its diagnostic entry.
++pub(super) fn remove_calls(thread: u32) {
++    CALLS.lock().unwrap_or_else(|e| e.into_inner()).retain(|call| call.0 != thread);
++}
++
+ /// The pipeline this thread is making ([`label`]).
+ fn label_now() -> String {
+     LABEL.with(|l| l.borrow().clone())
+@@ -239,9 +259,17 @@ fn label_now() -> String {
+ /// A creation of this thread, listed in [`CALLS`] until dropped.
+ struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
+ 
++fn trace_native() -> bool {
++    static TRACE: OnceLock<bool> = OnceLock::new();
++    *TRACE.get_or_init(|| std::env::var_os("LARP_TRACE_AMD_PIPELINES").is_some_and(|v| v == "1"))
++}
++
+ fn call(what: &'static str, name: &str) -> Call {
+     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
+     let label = LABEL.with(|l| l.borrow().clone());
++    if trace_native() {
++        eprintln!("NATIVE_PSO_BEGIN {thread}:{since} {what} {name} {label}");
++    }
+     let zone = larp_tracy::Zone::at(match what {
+         "load" => larp_tracy::location!("pipeline: load"),
+         _ => larp_tracy::location!("pipeline: create"),
+@@ -256,6 +284,9 @@ fn call(what: &'static str, name: &str) -> Call {
+ 
+ impl Drop for Call {
+     fn drop(&mut self) {
++        if trace_native() {
++            eprintln!("NATIVE_PSO_END {}:{}", self.0, self.1);
++        }
+         CALLS
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+@@ -636,12 +667,13 @@ pub(crate) fn pipeline(
+     }
+     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+     let began = Instant::now();
+-    let (found, replace) = match read(name) {
++    let cached = if super::make::compiler_guard::active() && forgotten(name) { Found::Absent } else { read(name) };
++    let (found, replace) = match cached {
+         Found::Blob(blob) => {
+             let created = Instant::now();
+             let made = {
+                 let _call = call("load", name);
+-                create(Some(&blob))
++                super::make::compiler_guard::driver_load(name, || create(Some(&blob)))
+             };
+             match made {
+                 Ok(pso) => {
+@@ -694,7 +726,7 @@ pub(crate) fn pipeline(
+     let created = Instant::now();
+     let pso = {
+         let _call = call("make", name);
+-        create(None)?
++        super::make::compiler_guard::driver_call(|| create(None))?
+     };
+     COUNTS.without[kind].add(created.elapsed());
+     MADE.fetch_add(1, Relaxed);
+@@ -1166,6 +1198,15 @@ pub(crate) fn report() {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn a_faulted_blob_is_not_read_again_this_run() {
++        let name = "00000000000000000000000000000000faulted";
++        assert!(!super::forgotten(name));
++        super::forget_faulted(name);
++        assert!(super::forgotten(name));
++        assert!(!super::forgotten("another"));
++    }
++
+     use super::*;
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index dfa119e..4052f65 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -211,6 +211,8 @@ fn preload_allowed_for(tier: u8) -> bool {
+     true
+ }
+ 
++pub(super) mod compiler_guard;
++
+ /// What a host pipeline is made from, and the host pipeline once made.
+ pub(crate) struct Pending {
+     shaders: Vec<Arc<Shader>>,
+@@ -244,6 +246,14 @@ unsafe impl Send for Pending {}
+ unsafe impl Sync for Pending {}
+ 
+ impl Pending {
++    /// Settles the pipeline as not made (the compiler guard has it on its
++    /// list) and wakes whoever waits for it.
++    fn unavailable(&self) {
++        let _ = self.made.set(None);
++        std::sync::atomic::fence(Ordering::SeqCst);
++        notify_done();
++    }
++
+     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+@@ -338,6 +348,10 @@ impl Pending {
+         if self.made.get().is_some() {
+             return;
+         }
++        if compiler_guard::skip(&self.key) {
++            self.unavailable();
++            return;
++        }
+         let host = || match &self.base {
+             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+             Some(base) => {
+@@ -872,6 +886,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+         make_here(p);
+     } else if p.made.get().is_none() {
++        if compiler_guard::active() {
++            bump(p);
++        }
+         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+         let _waiter = DoneWaiter::enter();
+         let (lock, done) = &DONE;
+@@ -1093,6 +1110,10 @@ fn bump(p: &Arc<Pending>) {
+ /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
+ /// it did.
+ fn claim(p: &Pending) -> bool {
++    // The guard can park and replace a compiler worker, but not a title thread.
++    if compiler_guard::active() {
++        return false;
++    }
+     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     let state = p.queue_state.load(Ordering::Relaxed);
+     if state != QUEUED && state != REQUESTED {
+@@ -1960,7 +1981,14 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+ /// (capped at 24 and by RAM) while the title waits at its menu; extra workers
+ /// past `steady` exit once the hold ends (`larpcity/larp`).
+ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
++    let burst = match ram_gib {
++        Some(gb) if gb <= 8 => 4,
++        Some(gb) if gb <= 16 => 6,
++        Some(gb) if gb <= 24 => 8,
++        Some(gb) if gb <= 32 => 10,
++        _ => memory_cap(ram_gib),
++    };
++    logical.clamp(2, 24).min(burst).max(default_workers_for(logical, ram_gib))
+ }
+ 
+ /// How many workers make pipelines: returns `(steady, while_held)`.
+@@ -2303,53 +2331,65 @@ fn workers() -> bool {
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         let (steady, while_held) = worker_count();
+-        for i in 0..while_held {
+-            let spawned = std::thread::Builder::new()
+-                .name(format!("larp-pipelines-{i}"))
+-                .spawn(move || {
+-                    crate::host::disable_thread_power_throttling();
+-                    // Its blobs wait for room in the writers' queue; a
+-                    // title thread's do not (`super::blobs::queue`).
+-                    super::blobs::waits_for_room();
+-                    let mut current_bulk = None;
+-                    sync_worker_priority(bulk_building(), &mut current_bulk);
+-                    loop {
+-                        if leaves(i, steady, holding_input()) {
+-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+-                            return;
+-                        }
+-                        let asked = Instant::now();
+-                        let Some(p) = next(i, steady) else {
+-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+-                            return;
+-                        };
+-                        let bulk = bulk_building();
+-                        sync_worker_priority(bulk, &mut current_bulk);
+-                        if !bulk {
+-                            sync_driver_compiler_priority(false);
+-                        }
+-                        let began = Instant::now();
+-                        BUSY.fetch_add(1, Ordering::Relaxed);
+-                        p.make();
+-                        BUSY.fetch_sub(1, Ordering::Relaxed);
+-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+-                        finished();
+-                    }
+-                });
+-            if let Err(e) = spawned {
+-                tracing::warn!(error = %e, "host pipeline workers: one not started");
+-            } else {
+-                WORKERS.fetch_add(1, Ordering::Relaxed);
+-                running = true;
+-            }
++        STEADY.store(steady, Ordering::Relaxed);
++        compiler_guard::start();
++        for i in 0..while_held.min(MAX_WORKERS) {
++            running |= spawn_worker(i);
+         }
+         running
+     })
+ }
+ 
++pub(super) const MAX_WORKERS: usize = 32;
++static STEADY: AtomicUsize = AtomicUsize::new(1);
++
++pub(super) fn spawn_worker(i: usize) -> bool {
++    let steady = STEADY.load(Ordering::Relaxed);
++    WORKERS.fetch_add(1, Ordering::Relaxed);
++    let spawned = std::thread::Builder::new().name(format!("larp-pipelines-{i}")).spawn(move || {
++        crate::host::disable_thread_power_throttling();
++        // Its blobs wait for room in the writers' queue; a
++        // title thread's do not (`super::blobs::queue`).
++        super::blobs::waits_for_room();
++        let mut current_bulk = None;
++        sync_worker_priority(bulk_building(), &mut current_bulk);
++        loop {
++            if leaves(i, steady, holding_input()) {
++                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
++                WORKERS.fetch_sub(1, Ordering::Relaxed);
++                return;
++            }
++            let asked = Instant::now();
++            let Some(p) = next(i, steady) else {
++                WORKERS.fetch_sub(1, Ordering::Relaxed);
++                return;
++            };
++            let bulk = bulk_building();
++            sync_worker_priority(bulk, &mut current_bulk);
++            if !bulk {
++                sync_driver_compiler_priority(false);
++            }
++            let began = Instant::now();
++            BUSY.fetch_add(1, Ordering::Relaxed);
++            {
++                let _job = compiler_guard::Job::begin(i, &p);
++                p.make();
++            }
++            BUSY.fetch_sub(1, Ordering::Relaxed);
++            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
++            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
++            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
++            finished();
++        }
++    });
++    if let Err(e) = spawned {
++        WORKERS.fetch_sub(1, Ordering::Relaxed);
++        tracing::warn!(error = %e, "host pipeline workers: one not started");
++        return false;
++    }
++    true
++}
++
+ /// The workers' time since the start, in ns: waiting for a pipeline to
+ /// make, and making them (of which the translations' and the host's are
+ /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
+@@ -2439,10 +2479,10 @@ mod tests {
+     fn worker_counts_scale_with_cpu_and_ram() {
+         // 16 GB PCs cap at 4 workers even on high-core CPUs.
+         assert_eq!(default_workers_for(16, Some(15)), 4);
+-        assert_eq!(hold_workers_for(16, Some(15)), 4);
++        assert_eq!(hold_workers_for(16, Some(15)), 6);
+         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
+         assert_eq!(default_workers_for(12, Some(31)), 8);
+-        assert_eq!(hold_workers_for(12, Some(31)), 8);
++        assert_eq!(hold_workers_for(12, Some(31)), 10);
+         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
+         assert_eq!(default_workers_for(16, Some(63)), 12);
+         assert_eq!(hold_workers_for(16, Some(63)), 16);
+diff --git a/crates/larp-gpu/src/pipeline/make/compiler_guard.rs b/crates/larp-gpu/src/pipeline/make/compiler_guard.rs
+new file mode 100644
+index 0000000..458ce90
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/compiler_guard.rs
+@@ -0,0 +1,453 @@
++//! AMD pipeline compiler recovery, adapted from LarpCity's GPL-3.0-or-later
++//! `pipeline/make.rs` at 5abf5e339654a07935ed4b27d3a696c1d3f61f0c (#208).
++//!
++//! A faulting worker stays parked inside the driver. The watcher replaces the
++//! worker, with a cap because a parked worker keeps its stack and any driver
++//! allocations or locks, and settles the pipeline:
++//!
++//! - a fault while the pipeline is created from its cached blob drops that
++//!   blob (`blobs::forget_faulted`) and queues the pipeline again, so the replacement
++//!   worker makes it from its shaders, with no strike: the blob alone may be
++//!   what the compiler cannot take;
++//! - a fault while it is made from its shaders strikes it: it is unavailable
++//!   for the run, and a second strike under the same fingerprint skips it at
++//!   later launches. The fingerprint is the build, the driver (version, file
++//!   time and size) and the translation key (`shader_cache::translation_key`:
++//!   translator sources and switches), so a changed switch or driver tries
++//!   the pipeline again.
++
++use std::cell::Cell;
++use std::collections::HashSet;
++use std::io::Write;
++use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Dxgi::*;
++use windows::core::Interface;
++use windows_sys::Win32::Foundation::{CloseHandle, EXCEPTION_ACCESS_VIOLATION, HANDLE};
++use windows_sys::Win32::System::Diagnostics::Debug::{
++    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
++    RemoveVectoredExceptionHandler,
++};
++use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
++use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
++use windows_sys::Win32::System::Threading::{
++    CreateEventW, GetCurrentProcess, INFINITE, SetEvent, Sleep, TerminateProcess,
++    WaitForSingleObject,
++};
++
++use super::{BUSY, MAX_WORKERS, NOT_QUEUED, Pending, QUEUE, REQUESTED, WORKERS, finished, making_now, spawn_worker};
++use crate::pipeline::blobs;
++
++const WARM_BAD_FILE: &str = "warm-bad.txt";
++const MAX_REPLACEMENTS: usize = 4;
++const STUCK_FOR: Duration = Duration::from_secs(120);
++
++struct Guard {
++    base: usize,
++    end: usize,
++    event: usize,
++    fingerprint: String,
++    bad_keys: Mutex<HashSet<String>>,
++}
++
++static GUARD: OnceLock<Option<Guard>> = OnceLock::new();
++static ACTIVE_JOBS: Mutex<[Option<JobInfo>; MAX_WORKERS]> =
++    Mutex::new([const { None }; MAX_WORKERS]);
++// One pending fault per worker index, published after its address and offset.
++static FAULTS: AtomicU64 = AtomicU64::new(0);
++static FAULT_ADDR: [AtomicU64; MAX_WORKERS] = [const { AtomicU64::new(0) }; MAX_WORKERS];
++static FAULT_OFFSET: [AtomicU64; MAX_WORKERS] = [const { AtomicU64::new(0) }; MAX_WORKERS];
++
++thread_local! {
++    static WORKER: Cell<Option<usize>> = const { Cell::new(None) };
++    static IN_DRIVER: Cell<bool> = const { Cell::new(false) };
++}
++
++pub(super) fn start() {
++    GUARD.get_or_init(install);
++}
++
++fn guard() -> Option<&'static Guard> {
++    GUARD.get().and_then(Option::as_ref)
++}
++
++pub(super) fn active() -> bool {
++    guard().is_some()
++}
++
++pub(super) fn skip(key: &str) -> bool {
++    guard().is_some_and(|guard| {
++        guard
++            .bad_keys
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .contains(key)
++    })
++}
++
++fn install() -> Option<Guard> {
++    if std::env::var("LARP_COMPILER_GUARD").is_ok_and(|v| v.trim() == "0") {
++        return None;
++    }
++    let host = crate::host::host()?;
++    // SAFETY: query the adapter for the already-created D3D12 device.
++    let adapter = unsafe {
++        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++            .and_then(|factory| {
++                factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
++            })
++            .ok()?
++    };
++    if unsafe { adapter.GetDesc1().ok()? }.VendorId != 0x1002 {
++        return None;
++    }
++    let mut image: MODULEINFO = unsafe { std::mem::zeroed() };
++    let mut filename = vec![0u16; 32768];
++    // SAFETY: the live device keeps the driver loaded and the output buffers are valid.
++    let filename_len = unsafe {
++        let module = GetModuleHandleW(windows::core::w!("amdxc64.dll").as_ptr());
++        if module.is_null()
++            || K32GetModuleInformation(
++                GetCurrentProcess(),
++                module,
++                &mut image,
++                size_of::<MODULEINFO>() as u32,
++            ) == 0
++        {
++            tracing::warn!("AMD pipeline compiler guard unavailable: amdxc64.dll not loaded");
++            return None;
++        }
++        GetModuleFileNameW(module, filename.as_mut_ptr(), filename.len() as u32) as usize
++    };
++    let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
++    let fingerprint = fingerprint(version, &filename[..filename_len]);
++    let bad_keys = blobs::dir().map_or_else(HashSet::new, |dir| {
++        parse_bad_keys(&read_list(&dir.join(WARM_BAD_FILE)), &fingerprint)
++    });
++    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
++    if event.is_null() {
++        tracing::warn!("AMD pipeline compiler guard unavailable: could not create event");
++        return None;
++    }
++    // Install ahead of the generic crash logger; worker TLS is armed only once
++    // installation has completed. The event and handler live until process exit.
++    let handler = unsafe { AddVectoredExceptionHandler(1, Some(compiler_crashed)) };
++    if handler.is_null() {
++        unsafe { CloseHandle(event) };
++        tracing::warn!("AMD pipeline compiler guard unavailable: could not install handler");
++        return None;
++    }
++    let event_id = event as usize;
++    if let Err(error) = std::thread::Builder::new()
++        .name("larp-amd-compiler-watch".into())
++        .spawn(move || watch(event_id))
++    {
++        unsafe {
++            RemoveVectoredExceptionHandler(handler);
++            CloseHandle(event);
++        }
++        tracing::warn!(%error, "AMD pipeline compiler guard unavailable: could not start watcher");
++        return None;
++    }
++    let base = image.lpBaseOfDll as usize;
++    tracing::info!(
++        quarantined = bad_keys.len(),
++        "AMD pipeline compiler guard active"
++    );
++    Some(Guard {
++        base,
++        end: base + image.SizeOfImage as usize,
++        event: event_id,
++        fingerprint,
++        bad_keys: Mutex::new(bad_keys),
++    })
++}
++
++struct JobInfo {
++    pipeline: Arc<Pending>,
++    thread: u32,
++}
++
++pub(super) struct Job(Option<usize>);
++
++impl Job {
++    pub(super) fn begin(worker: usize, pipeline: &Arc<Pending>) -> Self {
++        if !active() {
++            return Self(None);
++        }
++        ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner())[worker] = Some(JobInfo {
++            pipeline: Arc::clone(pipeline),
++            thread: crate::host::thread_id(),
++        });
++        WORKER.set(Some(worker));
++        Self(Some(worker))
++    }
++}
++
++impl Drop for Job {
++    fn drop(&mut self) {
++        if let Some(worker) = self.0 {
++            WORKER.set(None);
++            ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner())[worker] = None;
++        }
++    }
++}
++
++/// Limit recovery to native D3D12 pipeline creation on our workers. Nothing
++/// that holds a Rust queue or cache lock should be inside this scope.
++pub(in crate::pipeline) fn driver_call<T>(create: impl FnOnce() -> T) -> T {
++    struct Disarm;
++    impl Drop for Disarm {
++        fn drop(&mut self) {
++            IN_DRIVER.set(false);
++        }
++    }
++    if WORKER.get().is_none() {
++        return create();
++    }
++    IN_DRIVER.set(true);
++    let _disarm = Disarm;
++    create()
++}
++
++/// The cached blob each worker is creating its pipeline from, while it is in
++/// the driver ([`driver_load`]); read by the watcher after a fault, never by
++/// the handler.
++static LOADING: Mutex<[Option<String>; MAX_WORKERS]> = Mutex::new([const { None }; MAX_WORKERS]);
++
++/// [`driver_call`] for a pipeline created from its cached blob `name`: a
++/// fault inside drops the blob and retries the pipeline without it.
++pub(in crate::pipeline) fn driver_load<T>(name: &str, create: impl FnOnce() -> T) -> T {
++    let Some(worker) = WORKER.get() else {
++        return create();
++    };
++    LOADING.lock().unwrap_or_else(|e| e.into_inner())[worker] = Some(name.to_owned());
++    let made = driver_call(create);
++    LOADING.lock().unwrap_or_else(|e| e.into_inner())[worker] = None;
++    made
++}
++
++fn covered_fault(access: usize, address: usize, _offset: usize) -> bool {
++    // LarpCity covers near-null reads and writes. RDNA 2 drivers also write
++    // to 0x2000000c from the compiler: +0xd5aab0 on 32.0.21045.29003 (RX
++    // 6700 XT), +0xd5a790 and +0xd5aab0 on 32.0.21045.1000 (RX 6950 XT,
++    // skuza-oss/vodka#735). The address is the signature, not the offset.
++    matches!(access, 0 | 1) && (address < 0x10000 || (access, address) == (1, 0x2000_000c))
++}
++
++unsafe extern "system" fn compiler_crashed(info: *mut EXCEPTION_POINTERS) -> i32 {
++    if !IN_DRIVER.try_with(Cell::get).unwrap_or(false) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    let Some(worker) = WORKER.try_with(Cell::get).ok().flatten() else {
++        return EXCEPTION_CONTINUE_SEARCH;
++    };
++    let Some(guard) = guard() else {
++        return EXCEPTION_CONTINUE_SEARCH;
++    };
++    // SAFETY: Windows passes a live exception record. Restrict recovery to
++    // faults from amdxc64 itself, never faults in the game or another DLL.
++    let record = unsafe { &*(*info).ExceptionRecord };
++    let ip = record.ExceptionAddress as usize;
++    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
++        || record.NumberParameters < 2
++        || !(guard.base..guard.end).contains(&ip)
++    {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    let [access, address, ..] = record.ExceptionInformation;
++    let offset = ip - guard.base;
++    if !covered_fault(access, address, offset) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    // No unwinding, allocation, logging, or locking from the handler.
++    let _ = IN_DRIVER.try_with(|armed| armed.set(false));
++    FAULT_ADDR[worker].store(address as u64, Ordering::Relaxed);
++    FAULT_OFFSET[worker].store(offset as u64, Ordering::Relaxed);
++    FAULTS.fetch_or(1 << worker, Ordering::Release);
++    unsafe { SetEvent(guard.event as HANDLE) };
++    loop {
++        unsafe { Sleep(INFINITE) };
++    }
++}
++
++fn watch(event: usize) {
++    let created = || blobs::MADE.load(Ordering::Relaxed) + blobs::LOADED.load(Ordering::Relaxed);
++    let mut progress = None;
++    let mut caught = 0;
++    loop {
++        let wait = if progress.is_some() { 5000 } else { INFINITE };
++        unsafe { WaitForSingleObject(event as HANDLE, wait) };
++        let faults = FAULTS.swap(0, Ordering::AcqRel);
++        for worker in 0..MAX_WORKERS {
++            if faults & (1 << worker) == 0 {
++                continue;
++            }
++            caught += 1;
++            recover(worker, caught <= MAX_REPLACEMENTS);
++            progress = Some((Instant::now(), created()));
++        }
++        if let Some((at, then)) = progress {
++            let now = created();
++            if now != then {
++                progress = None;
++            } else if making_now() == 0 {
++                progress = Some((Instant::now(), now));
++            } else if at.elapsed() >= STUCK_FOR {
++                stop("AMD compiler stopped making progress after a recovered fault");
++            }
++        }
++    }
++}
++
++fn recover(worker: usize, replace: bool) {
++    let job = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner())[worker].take();
++    let Some(JobInfo { pipeline, thread }) = job else {
++        stop("AMD compiler guard could not identify the faulting pipeline");
++    };
++    let offset = FAULT_OFFSET[worker].load(Ordering::Relaxed);
++    let address = FAULT_ADDR[worker].load(Ordering::Relaxed);
++    let loading = LOADING.lock().unwrap_or_else(|e| e.into_inner())[worker].take();
++    blobs::remove_calls(thread);
++    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(worker);
++    BUSY.fetch_sub(1, Ordering::Relaxed);
++    WORKERS.fetch_sub(1, Ordering::Relaxed);
++    if let Some(blob) = loading {
++        // The cached blob may be what the compiler cannot take: drop it and
++        // make the pipeline again from its shaders, with no strike.
++        tracing::warn!(key = pipeline.key, shaders = ?pipeline.shaders, blob, offset = format_args!("{offset:#x}"),
++            address = format_args!("{address:#x}"), "AMD compiler fault caught on a cached blob: retrying without it");
++        blobs::forget_faulted(&blob);
++        pipeline.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++        super::start(&pipeline, REQUESTED);
++    } else {
++        tracing::warn!(key = pipeline.key, shaders = ?pipeline.shaders, offset = format_args!("{offset:#x}"),
++            address = format_args!("{address:#x}"), "AMD compiler fault caught: skipping pipeline for this run");
++        record(&pipeline);
++        pipeline.unavailable();
++    }
++    finished();
++    if !replace {
++        stop("AMD compiler fault limit reached; restart to retry pipelines with a first strike");
++    }
++    if !spawn_worker(worker) {
++        stop("AMD compiler guard could not replace the faulting worker");
++    }
++    tracing::info!(worker, "AMD compiler worker replaced");
++}
++
++fn stop(message: &str) -> ! {
++    tracing::error!("{message}; see warm-bad.txt in the experimental pipeline cache");
++    // ExitProcess and D3D12 queries can deadlock on a lock held by the parked worker.
++    unsafe { TerminateProcess(GetCurrentProcess(), 1) };
++    std::process::abort();
++}
++
++fn read_list(path: &Path) -> String {
++    std::fs::read_to_string(path).unwrap_or_default()
++}
++
++fn fingerprint(driver: i64, filename: &[u16]) -> String {
++    use std::os::windows::ffi::OsStringExt;
++    let mut hash = blake3::Hasher::new();
++    hash.update(option_env!("VODKA_BUILD_ID").unwrap_or("dev").as_bytes());
++    hash.update(&driver.to_le_bytes());
++    let path = std::ffi::OsString::from_wide(filename);
++    if let Ok(metadata) = std::fs::metadata(path) {
++        use std::os::windows::fs::MetadataExt;
++        hash.update(&metadata.last_write_time().to_le_bytes());
++        hash.update(&metadata.file_size().to_le_bytes());
++    }
++    // Everything the pipelines' shaders are translated with: a switch that
++    // changes the DXIL (`LARP_NO_LIVE_QUADS`, `LARP_SHADER_OPT`, ...) or a new
++    // translator retries the pipelines struck before.
++    hash.update(&crate::shader_cache::translation_key());
++    hash.finalize().to_hex()[..16].to_owned()
++}
++
++fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
++    let tag = format!("fp={fingerprint}");
++    text.lines()
++        .filter_map(|line| {
++            let mut fields = line.split_whitespace();
++            let key = fields.next()?;
++            (key.len() == 32
++                && key.bytes().all(|byte| byte.is_ascii_hexdigit())
++                && fields.next() == Some(&tag))
++            .then(|| key.to_owned())
++        })
++        .collect()
++}
++
++fn has_strike(text: &str, key: &str, tag: &str) -> bool {
++    text.lines().any(|line| {
++        let mut fields = line.split_whitespace();
++        fields.next() == Some("#")
++            && fields.next() == Some("strike")
++            && fields.next() == Some(key)
++            && fields.next() == Some(tag)
++    })
++}
++
++fn record(pipeline: &Pending) {
++    let Some(guard) = guard() else { return };
++    if !guard
++        .bad_keys
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(pipeline.key.clone())
++    {
++        return;
++    }
++    let Some(dir) = blobs::dir() else { return };
++    let path = dir.join(WARM_BAD_FILE);
++    let tag = format!("fp={}", guard.fingerprint);
++    let key = &pipeline.key;
++    let repeated = has_strike(&read_list(&path), key, &tag);
++    let prefix = if repeated { "" } else { "# strike " };
++    let line = format!("{prefix}{key} {tag} {:?}\n", pipeline.shaders);
++    let saved = std::fs::create_dir_all(dir)
++        .and_then(|()| {
++            std::fs::OpenOptions::new()
++                .create(true)
++                .append(true)
++                .open(&path)
++        })
++        .and_then(|mut file| {
++            file.write_all(line.as_bytes())?;
++            file.sync_data()
++        });
++    if let Err(error) = saved {
++        tracing::warn!(%error, path = %path.display(), "could not record AMD compiler fault");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn recognizes_6700_xt_write_without_catching_unrelated_faults() {
++        assert!(covered_fault(1, 0x2000000c, 0xd5aab0));
++        assert!(covered_fault(1, 0x2000000c, 0xd5a790));
++        assert!(covered_fault(0, 8, 0x1234));
++        assert!(!covered_fault(0, 0x2000000c, 0xd5aab0));
++        assert!(!covered_fault(8, 8, 0x1234));
++    }
++
++    #[test]
++    fn retries_first_strikes_and_ignores_old_driver_fingerprints() {
++        let key = "0123456789abcdef0123456789abcdef";
++        let fp = "0123456789abcdef";
++        let strike = format!("# strike {key} fp={fp} shader");
++        assert!(has_strike(&strike, key, &format!("fp={fp}")));
++        assert!(!has_strike(&strike, key, "fp=0000000000000000"));
++        assert!(parse_bad_keys(&strike, fp).is_empty());
++        let repeated = format!("{strike}\n{key} fp={fp} shader");
++        assert!(parse_bad_keys(&repeated, fp).contains(key));
++        assert!(parse_bad_keys(&repeated, "0000000000000000").is_empty());
++    }
++}
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index ea4e314..19a8122 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -160,6 +160,14 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+     hash.update(&norm);
+ }
+ 
++/// The digest of everything a translation is made with (this translator's
++/// sources, the switches it reads, the host's heap limits and wave size):
++/// what the AMD compiler guard keys its quarantine by, so a pipeline struck
++/// with one configuration is tried again under another.
++pub(crate) fn translation_key() -> [u8; 32] {
++    *build()
++}
++
+ fn build() -> &'static [u8; 32] {
+     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+     BUILD.get_or_init(|| {
+@@ -216,6 +224,9 @@ pub(crate) fn translation_settings_for(float_bits: u32, wave64_only: bool) -> [u
+     // And whether the host is NVIDIA's, whose graphics stages read user
+     // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
++    if larp_shader::emit::host_is_amd() {
++        hash.update(b"AMD_SAFE_DESCRIPTOR_JOINS\0");
++    }
+     // So are the switches a translation reads: without them here a
+     // run with a translator switch set is served the translations an
+     // earlier run of the same executable cached with the switch unset.
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 10bbe27..1dcdd08 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -3010,7 +3010,7 @@ pub fn set_host_amd(amd: bool) {
+ }
+ 
+ /// Whether [`set_host_amd`] said the host GPU is AMD.
+-pub(super) fn host_is_amd() -> bool {
++pub fn host_is_amd() -> bool {
+     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+@@ -10497,7 +10497,7 @@ impl<'a> Lower<'a> {
+         // Use a dedicated non-uniform handle so AMD's `amdxc64` never merges
+         // `getDimensions` with a uniform load handle (null read at 0x8, +0x861b9f).
+         self.note_slot(&src);
+-        let h = self.size_view_handle(site, &src, props)?;
++        let h = self.size_view_handle(site, &src, props, image.is_none())?;
+         let c = self.cur;
+         let i32t = self.s.t.i32;
+         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+@@ -10883,8 +10883,11 @@ impl<'a> Lower<'a> {
+         site: Site,
+         src: &Source,
+         props: (u32, u32),
++        buffer: bool,
+     ) -> Result<V, Why> {
+-        if let Source::Loaded { load, first } = src {
++        if (!host_is_amd() || buffer && !self.x.res.waterfall.loads.contains(&site))
++            && let Source::Loaded { load, first } = src
++        {
+             let index = self.heap_index(*load, *first, false)?;
+             let index = self.listed(src, index, false, props);
+             return Ok(self.s.heap_handle(self.cur, index, false, true, props));
+@@ -11028,6 +11031,7 @@ impl<'a> Lower<'a> {
+             && !(self.x.native.wave64 && host_uses_wave32())
+             && !LANE_PAIRS.get()
+             && !LOCAL_WAVES.get()
++            && !host_is_amd()
+             && self.whole_blocks().is_some();
+         if !widenable || SPLIT_JOINS.get() {
+             return Some(true);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 306053d..31fe32f 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -133,7 +133,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_ps_keep_waterfall_default, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia};
++pub use lower::{host_is_amd, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_ps_keep_waterfall_default, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+diff --git a/launcher/src-tauri/src/process.rs b/launcher/src-tauri/src/process.rs
+index 35064bc..056dec9 100644
+--- a/launcher/src-tauri/src/process.rs
++++ b/launcher/src-tauri/src/process.rs
+@@ -730,10 +730,10 @@ impl Runner {
+             }
+             Kind::Shaders => {
+                 warn_foreign_shaders(config, root, output);
+-                first
+-                    .arg("prepare-shaders")
+-                    .arg(&config.paths.game_dir)
+-                    .arg("--pipelines");
++                first.arg("prepare-shaders").arg(&config.paths.game_dir);
++                if std::env::var_os("LARP_PREPARE_NATIVE").is_some_and(|v| v == "1") {
++                    first.arg("--pipelines");
++                }
+             }
+             Kind::Profile => {
+                 first.arg("nvprofile");
+@@ -759,12 +759,12 @@ impl Runner {
+             output.status.done = None;
+             output.status.total = None;
+             output.message("Translating shaders in compatibility mode");
+-            output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
++            output.note("This older LARP build uses translate. Compatibility mode may leave the gameplay cache unchanged.");
+             let mut fallback = prepare_command(config, root, kind)?;
+-            fallback
+-                .arg("translate")
+-                .arg(&config.paths.game_dir)
+-                .arg("--pipelines");
++            fallback.arg("translate").arg(&config.paths.game_dir);
++            if std::env::var_os("LARP_PREPARE_NATIVE").is_some_and(|v| v == "1") {
++                fallback.arg("--pipelines");
++            }
+             let mut report = self.execute(fallback, output, false)?;
+             report.compatibility_mode = true;
+             return Ok(report);
