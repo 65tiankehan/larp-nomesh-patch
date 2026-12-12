@@ -24,7 +24,7 @@ Vodka NoMesh translates mesh shader work into compute and raster passes for Dire
 | Area | Contributions we especially need |
 | --- | --- |
 | AMD & older NVIDIA GPUs | RX 5600/5700 XT and GTX 10-series compatibility, device hangs, crashes and long-session stability |
-| Rendering correctness | Purple map artifacts, phone UI, lighting, shadows, reflections and missing geometry |
+| Rendering correctness | Purple map artifacts, rendering anomalies, lighting, shadows, reflections and missing geometry |
 | Performance | CPU/GPU profiling, shader translation, memory management, stutter and 1% lows |
 | Upscaling & frame generation | XeSS/FSR compatibility, ghosting and frame pacing |
 | First-time contributors | Reproduction scripts, regression tests, build fixes and better documentation |
