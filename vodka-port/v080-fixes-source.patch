@@ -1,0 +1,1153 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index afc8bfd..98a793d 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -293,7 +293,7 @@ impl Setting {
+     /// variable: the output size, which the launcher passes through
+     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
+     pub const fn at_launch(&self) -> bool {
+-        matches!(self.target, Target::OutputSize { .. })
++        false
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 26d42fb..c98246f 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -501,6 +501,7 @@ float3 limit_probe_light(float3 was, float3 found, float ceiling, uint no_ray) {
+ 
+ float3 mix_specular(float3 found, float3 sky, float share) {
+     found = finite3(found) ? max(found, 0.0) : 0.0;
++    sky = finite3(sky) ? max(sky, 0.0) : 0.0;
+     sky = min(cap_luma(sky, dot(found, LUMA)), found);
+     return lerp(found, sky, saturate(share));
+ }
+@@ -558,12 +559,16 @@ float3 stable_miss(float4 room, float4 recent, float share) {
+ }
+ 
+ float turn_hold(float previous, float before, float recent, float seconds, float alignment, float moved, bool continuous) {
++#ifndef TURN_HOLD
++    return 0.0;
++#else
+     if (!continuous || !finite1(previous) || !finite1(before) || !finite1(recent) ||
+         !finite1(seconds) || !finite1(alignment) || !finite1(moved) ||
+         moved > 1.25 || alignment < 0.5 || seconds > 0.5) return 0.0;
+     float held = max(previous - max(seconds, 0.0) * 0.025, 0.0);
+     if (alignment < 0.99995 && recent < before) held = max(held, 0.25 * (before - recent));
+     return min(held, 0.04);
++#endif
+ }
+ 
+ float visible_turn_hold() {
+@@ -1284,7 +1289,7 @@ float3 unpack(uint v) {
+     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * scale;
+ }
+ uint pack(float3 c) {
+-    c = clamp(c, 0.0, 65408.0);
++    c = finite3(c) ? clamp(c, 0.0, 65408.0) : 0.0;
+     float top = max(c.r, max(c.g, c.b));
+ #ifdef FAST_RESOLVE
+     uint e = uint(clamp(int((asuint(top) >> 23) & 255u) - 111, 0, 31));
+@@ -1539,11 +1544,20 @@ unsafe impl Send for Pass {}
+ // SAFETY: as above.
+ unsafe impl Sync for Pass {}
+ 
++fn turn_hold_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_AMBIENT_TURN_HOLD")
++            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
++    })
++}
++
+ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+     let mut root: Option<ID3D12RootSignature> = None;
++    let turn_hold_def = if turn_hold_enabled() { "#define TURN_HOLD\n" } else { "" };
+     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+         let code = crate::host::compile(
+-            &format!("#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
++            &format!("#define {part}\n{turn_hold_def}#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
+             entry,
+             s!("cs_5_1"),
+         )?;
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 5a85b7a..bd77c8f 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1540,7 +1540,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     let reactive = resource(0xD8);
+     let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+     let mut jitter = title_jitter;
+-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
++    if ctx.fsr.is_none() && ctx.xess.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+         jitter = [-jitter[0], -jitter[1]];
+     }
+     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+@@ -1642,7 +1642,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     render,
+                     upscale,
+                     vectors_scale: scale,
+-                    jitter,
++                    jitter: title_jitter,
+                     reset,
+                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                     fov: read(desc, 0x1A4),
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index a98aa50..e3d1d56 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -661,7 +661,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32))
+ }
+ 
+ /// A texture of ours like `desc`, in `state`.
+-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
++pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+     let host = crate::host::host()?;
+     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+     let mut made: Option<ID3D12Resource> = None;
+@@ -1099,6 +1099,8 @@ struct Presenting {
+     /// The time between the title's last two presents.
+     step: Duration,
+     failures: u32,
++    /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
++    car: Option<crate::fgcar::mask::Mask>,
+ }
+ 
+ // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
+@@ -1179,6 +1181,7 @@ impl Presenting {
+             anew: true,
+             step: Duration::from_micros(33_333),
+             failures: 0,
++            car: None,
+         })
+     }
+ 
+@@ -1389,6 +1392,47 @@ impl Presenting {
+     }
+ }
+ 
++pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
++    retiring.retain(|(value, _)| *value > finished);
++}
++
++fn car_field<'a>(
++    car: &'a mut Option<crate::fgcar::mask::Mask>,
++    old: &mut Option<crate::fgcar::mask::Mask>,
++    table: &mut Option<crate::fgcar::mask::Table>,
++    list: &ID3D12GraphicsCommandList,
++    inputs: &Inputs,
++    reset: bool,
++    shadow: bool,
++) -> Option<&'a ID3D12Resource> {
++    static SAID: AtomicBool = AtomicBool::new(false);
++    let said = |why: &String| {
++        if !SAID.swap(true, Relaxed) {
++            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
++        }
++    };
++    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
++        *old = car.take();
++    }
++    if car.is_none() {
++        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
++    }
++    let from = crate::fgcar::mask::Inputs {
++        depth: &inputs.copies.depth,
++        vectors: &inputs.copies.vectors,
++        render: inputs.render,
++        vectors_size: inputs.vectors_size,
++        vectors_scale: inputs.vectors_scale,
++        depth_inverted: inputs.depth_inverted,
++        reset,
++        shadow,
++        fov: inputs.fov,
++    };
++    let (field, held) = car.as_mut()?.record(list, &from).inspect_err(said).ok()?;
++    *table = Some(held);
++    Some(field)
++}
++
+ /// Makes FSR's context for `made`.
+ fn make_feature(made: Made) -> Option<Feature> {
+     let _zone = larp_tracy::zone!("frame generation: make the feature");
+@@ -1536,6 +1580,7 @@ pub(crate) fn present(
+     format: DXGI_FORMAT,
+     plain: bool,
+ ) -> bool {
++    let hudless = crate::hudless::presented(&shown.texture);
+     if crate::xefg::presents() {
+         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+         return false;
+@@ -1656,6 +1701,9 @@ pub(crate) fn present(
+     let mut failure: Option<String> = None;
+     let swap_chain = p.swap_chain.as_raw();
+     let frame_ms = p.step.as_secs_f32() * 1000.0;
++    let mut car = p.car.take();
++    let mut car_old = None;
++    let mut car_table = None;
+     let mut mvfg_retired = Vec::new();
+     let ran = p.run(host, |list| {
+         if feature.is_none() {
+@@ -1694,45 +1742,86 @@ pub(crate) fn present(
+                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                     .collect();
+                 list.ResourceBarrier(&to_write);
++                if let Some(hudless) = &hudless {
++                    list.ResourceBarrier(&[transition(
++                        hudless,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    )]);
++                }
++                let bare = hudless.as_ref().filter(|h| {
++                    crate::mvfg::interface_ready() && {
++                        let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
++                        (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
++                    }
++                });
+                 let [right, up, forward, position] = view.axes();
+-                let frame = crate::fsrfg::Frame {
+-                    swap_chain,
+-                    depth: &inputs.copies.depth,
+-                    vectors: &inputs.copies.vectors,
+-                    picture: &pictures.kept,
+-                    output: &pictures.generated[0],
+-                    size,
+-                    format,
+-                    render: inputs.render,
+-                    jitter: inputs.jitter,
+-                    vectors_scale: inputs.vectors_scale,
+-                    planes: inputs.planes,
+-                    fov: inputs.fov,
+-                    frame_ms,
+-                    reset,
+-                    position,
+-                    up,
+-                    right,
+-                    forward,
+-                };
+                 failure = match &feature.context {
+-                    FeatureContext::Fsr(context) => context.generate(list, &frame).err(),
+-                    FeatureContext::Mvfg(context) => context.generate(list, &crate::mvfg::Frame {
+-                        depth: &inputs.copies.depth,
+-                        vectors: &inputs.copies.vectors,
+-                        picture: &pictures.kept,
+-                        outputs: &pictures.generated,
+-                        size, format,
+-                        render: inputs.render,
+-                        vectors_size: inputs.vectors_size,
+-                        vectors_scale: inputs.vectors_scale,
+-                        jitter: inputs.jitter,
+-                        vectors_jittered: inputs.vectors_jittered,
+-                        planes: inputs.planes,
+-                        depth_inverted: inputs.depth_inverted,
+-                        reset,
+-                    }, &mut mvfg_retired).err(),
++                    FeatureContext::Fsr(context) => {
++                        let ditto_bare = bare.filter(|_| context.library() == crate::ffx::Library::Ditto);
++                        let distortion = if context.patched.disocclusion {
++                            let shadow = context.patched.interpolation && crate::fgcar::shadow_on();
++                            car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
++                        } else {
++                            None
++                        };
++                        let frame = crate::fsrfg::Frame {
++                            swap_chain,
++                            depth: &inputs.copies.depth,
++                            vectors: &inputs.copies.vectors,
++                            picture: ditto_bare.unwrap_or(&pictures.kept),
++                            output: &pictures.generated[0],
++                            size,
++                            format,
++                            render: inputs.render,
++                            jitter: inputs.jitter,
++                            vectors_scale: inputs.vectors_scale,
++                            planes: inputs.planes,
++                            fov: inputs.fov,
++                            frame_ms,
++                            reset,
++                            position,
++                            up,
++                            right,
++                            forward,
++                            hudless: hudless.as_ref(),
++                            distortion,
++                        };
++                        let err = context.generate(list, &frame).err();
++                        if let (None, Some(bare)) = (&err, ditto_bare) {
++                            let _ = crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format);
++                        }
++                        err
++                    }
++                    FeatureContext::Mvfg(context) => {
++                        let err = context.generate(list, &crate::mvfg::Frame {
++                            depth: &inputs.copies.depth,
++                            vectors: &inputs.copies.vectors,
++                            picture: bare.unwrap_or(&pictures.kept),
++                            outputs: &pictures.generated,
++                            size, format,
++                            render: inputs.render,
++                            vectors_size: inputs.vectors_size,
++                            vectors_scale: inputs.vectors_scale,
++                            jitter: inputs.jitter,
++                            vectors_jittered: inputs.vectors_jittered,
++                            planes: inputs.planes,
++                            depth_inverted: inputs.depth_inverted,
++                            reset,
++                        }, &mut mvfg_retired).err();
++                        if let (None, Some(bare)) = (&err, bare) {
++                            let _ = crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format);
++                        }
++                        err
++                    }
+                 };
++                if let Some(hudless) = &hudless {
++                    list.ResourceBarrier(&[transition(
++                        hudless,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                    )]);
++                }
+                 let to_show: Vec<_> = pictures
+                     .generated
+                     .iter()
+@@ -1744,7 +1833,8 @@ pub(crate) fn present(
+         }
+     });
+     // What the list names, until it has run.
+-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), mvfg_retired)));
++    p.car = car;
++    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), mvfg_retired, hudless, car_old, car_table)));
+     match made {
+         Some(Some(new)) => {
+             if let Some(old) = p.feature.replace(new) {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f1d16c7..7797a8b 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3854,7 +3854,7 @@ impl State {
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             return false;
+         };
+-        if p.compute || p.mesh != mesh {
++        if p.compute || p.mesh != mesh || (mesh && p.mesh_emu.is_some()) {
+             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+             return false;
+         }
+@@ -5987,9 +5987,14 @@ impl State {
+             x
+         };
+         // Emulated mesh path (direct DispatchMesh / DispatchMeshX).
+-        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+-            && p.mesh_emu.is_some()
+-        {
++        // When mesh emulation is active, never fall through to hardware DispatchMesh
++        // (which fails Close() with E_FAIL if prepare_for binds a VS+PS mesh-emu-gfx PSO, refs #57).
++        if larp_shader::emit::mesh_emulation() {
++            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++                self.queried(list, false);
++                DROPPED.fetch_add(1, Ordering::Relaxed);
++                return;
++            };
+             let p = self.quad_pipeline(p);
+             if p.mesh_emu.is_some() {
+                 if self.is_shadow_mesh_pass() {
+@@ -6002,6 +6007,9 @@ impl State {
+                 self.queried(list, ran);
+                 return;
+             }
++            self.queried(list, false);
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++            return;
+         }
+         list.flush_mesh_emu();
+         #[cfg(feature = "diagnostics")]
+@@ -8754,6 +8762,22 @@ impl State {
+         out
+     }
+ 
++    fn before_shown_target(&self, list: &HostList, triangle: bool) {
++        if self.depth != 0 {
++            return;
++        }
++        let &[target] = self.targets.as_slice() else {
++            return;
++        };
++        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++            return;
++        };
++        if p.compute || p.mesh {
++            return;
++        }
++        crate::hudless::before_target_draw(list, target as This, p, triangle);
++    }
++
+     pub(crate) fn draw(
+         &mut self,
+         list: &HostList,
+@@ -8767,6 +8791,9 @@ impl State {
+         }
+         #[cfg(feature = "diagnostics")]
+         self.trace("draw", vertices, first);
++        if crate::hudless::wanted() {
++            self.before_shown_target(list, vertices == 3 && instances == 1);
++        }
+         let ready = self.prepare(list, false);
+         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
+         // triangle list without VB expansion; GS rectangle pipelines draw the
+@@ -8953,6 +8980,9 @@ impl State {
+         }
+         #[cfg(feature = "diagnostics")]
+         self.trace("indexed", indices, first);
++        if crate::hudless::wanted() {
++            self.before_shown_target(list, false);
++        }
+         // Indexed rectangles are drawn by the rectangle geometry stage or
+         // expanded directly for zero-GS vertex replacements (which take no VB/IB).
+         let rect_mode = self.rect_mode();
+diff --git a/crates/larp-gpu/src/fsrfg.rs b/crates/larp-gpu/src/fsrfg.rs
+index 58eebcc..fba473d 100644
+--- a/crates/larp-gpu/src/fsrfg.rs
++++ b/crates/larp-gpu/src/fsrfg.rs
+@@ -90,6 +90,15 @@ struct Configure {
+     frame: u64,
+ }
+ 
++/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
++#[repr(C)]
++struct RegisterDistortion {
++    header: Header,
++    resource: Resource,
++}
++
++const REGISTER_DISTORTION: u64 = 0x0002_0008;
++
+ /// `ffxDispatchDescFrameGenerationPrepareV2`.
+ #[repr(C)]
+ struct Prepare {
+@@ -197,6 +206,8 @@ pub(crate) struct Context {
+     pub(crate) provider: String,
+     /// The card memory it took, in bytes (0: not said).
+     pub(crate) memory: u64,
++    /// Its passes that are ours ([`crate::fgcar`]).
++    pub(crate) patched: crate::fgcar::swap::Passes,
+ }
+ 
+ // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
+@@ -248,9 +259,16 @@ pub(crate) struct Frame<'a> {
+     pub up: [f32; 3],
+     pub right: [f32; 3],
+     pub forward: [f32; 3],
++    /// The colour without the interface (`crate::hudless`), read by the runtime.
++    pub hudless: Option<&'a ID3D12Resource>,
++    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
++    pub distortion: Option<&'a ID3D12Resource>,
+ }
+ 
+ impl Context {
++    pub(crate) fn library(&self) -> ffx::Library {
++        self.library
++    }
+     /// A context for pictures of `size` and `format`, from inputs of
+     /// `render` at most, with creation `flags` ([`flags`]).
+     pub(crate) fn make(library: ffx::Library, size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+@@ -268,7 +286,13 @@ impl Context {
+         let mut handle: ffx::Context = std::ptr::null_mut();
+         // SAFETY: a chain of descriptions that live until the call returns;
+         // no allocation callbacks.
+-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
++        let mut create = || unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
++        let wanted = crate::fgcar::wanted();
++        let host = crate::host::host().filter(|_| library == ffx::Library::Amd && wanted.any());
++        let (result, swapped) = match host {
++            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, create),
++            None => (create(), Default::default()),
++        };
+         if result != OK || handle.is_null() {
+             return Err(format!("the context could not be made (FidelityFX {result})"));
+         }
+@@ -277,7 +301,15 @@ impl Context {
+         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+         // SAFETY: a context the runtime made; it writes the usage.
+         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
++        if host.is_some() {
++            let shadow = crate::fgcar::shadow_on();
++            if swapped.interpolation && (swapped.disocclusion || !wanted.car) {
++                tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: AMD's passes swapped for ours");
++            } else {
++                tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
++            }
++        }
++        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: swapped })
+     }
+ 
+     /// Records the generation of the frame before `f`'s picture on `list`;
+@@ -287,7 +319,11 @@ impl Context {
+         let frame = self.next.fetch_add(1, Relaxed);
+         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+         let mut handle = self.handle;
+-        let configure = Configure {
++        let mut distortion = f.distortion.map(|field| RegisterDistortion {
++            header: Header::new(REGISTER_DISTORTION),
++            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
++        });
++        let mut configure = Configure {
+             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+             swap_chain: f.swap_chain,
+             present_callback: std::ptr::null(),
+@@ -296,14 +332,17 @@ impl Context {
+             generation_callback_context: std::ptr::null_mut(),
+             enabled: true,
+             allow_async: false,
+-            hudless: Resource::NONE,
++            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
+             flags: NO_SWAP_CHAIN,
+             only_generated: false,
+             rect,
+             frame,
+         };
+-        // SAFETY: a context the runtime made and a description that lives
+-        // until the call returns.
++        if let Some(d) = &mut distortion {
++            configure.header.next = &mut d.header;
++        }
++        // SAFETY: a context the runtime made and a chain of descriptions that
++        // live until the call returns.
+         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+         if result != OK {
+             return Err(format!("configuring returned FidelityFX {result}"));
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index b3e9afa..d620aad 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2485,6 +2485,8 @@ pub(crate) struct HostList {
+     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
+     /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
+     mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
++    /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
++    hudless: std::sync::atomic::AtomicU64,
+ }
+ 
+ /// An allocator and a closed list of their own (the card copies' lists,
+@@ -7524,6 +7526,7 @@ impl Host {
+                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+                 ambient_used: std::sync::atomic::AtomicBool::new(false),
+                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
++                hudless: std::sync::atomic::AtomicU64::new(0),
+             })
+         }
+     }
+@@ -10994,6 +10997,7 @@ impl Host {
+             // Its deferred work and the value-write group still count.
+             if !send_title_list {
+                 crate::allocators::skipped();
++                crate::hudless::submitted(list.take_hudless());
+             } else {
+                 #[cfg(feature = "diagnostics")]
+                 if list.untouched() {
+@@ -11003,6 +11007,7 @@ impl Host {
+                 // leave are the textures' from here.
+                 list.layouts_submitted();
+                 lists.push(Some((*list.list).clone()));
++                crate::hudless::submitted(list.take_hudless());
+             }
+             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
+                 title_tail = Some(*list);
+@@ -12332,6 +12337,7 @@ impl HostList {
+         self.ambient_used.store(false, Ordering::Relaxed);
+         self.mesh_emu_holding.store(false, Ordering::Relaxed);
+         self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
++        crate::hudless::discard(self.hudless.swap(0, Ordering::Relaxed));
+         let dirty = self.dirty.swap(0, Ordering::Relaxed);
+         if dirty & DIRTY_SYNCED_TWIN != 0 {
+             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+@@ -12619,6 +12625,25 @@ impl HostList {
+     /// The host layout of flattened subresource `subresource` of `copy` at
+     /// this point of the list's recording: the submitted layout with this
+     /// list's own barrier entries covering `subresource` applied in order.
++    pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
++        if copy.shape() != [1, 1, 1] {
++            return None;
++        }
++        self.layout_of_now(copy, 0)
++    }
++
++    pub(crate) fn mark_hudless(&self, id: u64) {
++        self.hudless.store(id, Ordering::Relaxed);
++    }
++
++    pub(crate) fn hudless(&self) -> u64 {
++        self.hudless.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn take_hudless(&self) -> u64 {
++        self.hudless.swap(0, Ordering::Relaxed)
++    }
++
+     pub(crate) fn layout_of_now(
+         &self,
+         copy: &std::sync::Arc<crate::resource::HostTexture>,
+@@ -14851,7 +14876,7 @@ impl Host {
+ 
+ /// The swap chain formats a presented texture can be copied into: its own
+ /// family's.
+-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
++pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+     Some(match format.0 {
+         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
+         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
+@@ -15455,7 +15480,7 @@ impl Meter {
+             self.caption = Some(buffer);
+         }
+         let Some(caption) = &self.caption else { return };
+-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
++        let text = format!(" | vodka {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+         text.push(0);
+         // Setting the text waits for the window's thread (a title thread,
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+new file mode 100644
+index 0000000..4e308b3
+--- /dev/null
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -0,0 +1,345 @@
++//! The colour of a presented frame without the title's interface, for
++//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
++//! `hudless`): where the interface is drawn into the texture the title
++//! presents by one triangle of the interface composite, the texture as it
++//! is before that draw is copied into one of our textures in front of it,
++//! and the present after the list's submission tags the frame with the
++//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
++//!
++//! A copy is recorded by [`before_target_draw`], called from
++//! `crate::draw` before a draw into a single colour target with no
++//! depth, while frame generation is on ([`wanted`]): the target is one
++//! the title presents ([`SHOWN`]) and the draw is the title's interface
++//! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
++//! instance). One copy a list ([`crate::host::HostList::hudless`]); a
++//! list that recorded one has it taken at its submission
++//! ([`submitted`], from `crate::host`), and the present of its target
++//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
++//! for it since the target's last present.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Mutex, MutexGuard};
++
++use windows::Win32::Graphics::Direct3D12::{
++    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
++    ID3D12Resource,
++};
++use windows::core::Interface;
++
++use crate::host::HostList;
++use crate::object::This;
++use crate::pipeline::host::HostPipeline;
++
++/// The title's interface composite where the interface is no plane of the
++/// present: one triangle that blends the interface target over the
++/// frame's colour, the frame's last draw into the texture it presents.
++/// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
++/// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
++pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
++
++/// Whether draws are looked at for the colour without the interface:
++/// frame generation is on (`crate::dlssfg`), and the capture has not been
++/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
++/// detection ever misbehaves on a machine: frame generation then works
++/// exactly as it did before this capture existed).
++#[inline]
++pub(crate) fn wanted() -> bool {
++    static OFF: AtomicBool = AtomicBool::new(false);
++    static CHECKED: AtomicBool = AtomicBool::new(false);
++    if !CHECKED.load(Ordering::Relaxed) {
++        let off = std::env::var("LARP_FG_HUDLESS")
++            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
++        OFF.store(off, Ordering::Relaxed);
++        CHECKED.store(true, Ordering::Relaxed);
++        if off {
++            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
++        }
++    }
++    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
++}
++
++/// The host textures of the last presents (their addresses): the textures
++/// the title presents (it has two, in turn).
++static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
++static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
++
++/// A copy of a presented texture taken in front of the interface composite.
++struct Copied {
++    id: u64,
++    epoch: u64,
++    /// The host texture copied (its address).
++    target: usize,
++    texture: ID3D12Resource,
++}
++
++/// The copies recorded in lists not submitted yet, and those submitted and
++/// not presented yet, in submission order.
++static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
++static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
++static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
++
++/// The textures the copies go to in turn (a present reads one while later
++/// lists may already be recorded), with their size and format.
++struct HudlessTextures {
++    size: [u32; 2],
++    format: i32,
++    textures: [ID3D12Resource; 4],
++}
++
++static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
++
++// Since the last line about it (every ten seconds): copies recorded,
++// presents tagged with one, presents with frame generation on that had
++// none, composite draws, those after a copy in their list, draws of other
++// pipelines into a presented texture, copies with no free texture.
++static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
++const HUD_COPIES: usize = 0;
++const HUD_TAGGED: usize = 1;
++const HUD_MISSING: usize = 2;
++const HUD_COMPOSITES: usize = 3;
++const HUD_AGAIN: usize = 4;
++const HUD_OTHERS: usize = 5;
++const HUD_BUSY: usize = 6;
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// What the card's time in the copy [`before_target_draw`] records goes
++/// under (`crate::cardzones`): the draw behind it takes a mark of its own.
++pub(crate) const CARD_COPY: &str =
++    "layer: frame generation's copy of the colour without the interface";
++
++/// Before a draw of `pipeline` into `target` alone (no depth), with frame
++/// generation: if `target` is a texture the title presents and the draw is
++/// the title's interface composite ([`INTERFACE_COMPOSITE`]; `triangle`:
++/// one triangle, one instance), the target as it is now, the frame
++/// without the interface, is copied into a texture of ours, recorded into
++/// `list` in front of the draw; the present after the list's submission
++/// takes it as the colour without the interface. One copy a list. Other
++/// pipelines that draw into a presented texture are named in the log once
++/// each with their shader hashes: the interface is in the copy if one of
++/// them draws it before the composite, and the hashes say whether the
++/// composite's are [`INTERFACE_COMPOSITE`]'s.
++pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
++    let Some(texture) = crate::resource::host_resource(target) else { return };
++    let shown = texture.as_raw() as usize;
++    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
++        return;
++    }
++    let composite =
++        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
++    if !composite {
++        HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
++        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++        let key = std::ptr::from_ref(pipeline) as usize;
++        let mut seen = lock(&SEEN);
++        if !seen.contains(&key) && seen.len() < 24 {
++            seen.push(key);
++            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
++            tracing::info!(
++                pipeline = %pipeline.name,
++                state = %pipeline.state,
++                triangle,
++                hashes = ?hashes,
++                after_the_copy_in_its_list = list.hudless() != 0,
++                "frame generation: this pipeline draws into the texture the title presents (the scene's \
++                 composite does; an interface drawn here before the interface composite would be in the \
++                 colour without the interface)"
++            );
++        }
++        return;
++    }
++    HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
++    if list.hudless() != 0 {
++        HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
++        return;
++    }
++    let epoch = crate::dlss::temporal_epoch();
++    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
++    // The target's host copy and the layout it is in at this point of the
++    // list's recording: the copy's barriers bracket from and back to it.
++    let Some(host_texture) = crate::resource::host_copy(target) else { return };
++    let Some(layout) = list.layout_now(&host_texture) else {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            tracing::warn!(
++                "frame generation: the presented texture has more than one subresource; no colour without \
++                 the interface is copied for it (said once)"
++            );
++        }
++        return;
++    };
++    let Some(copy) = hudless_texture(texture, id) else { return };
++    crate::cardzones::own(list, CARD_COPY);
++    // To a layout that holds the copy's read, the copy, back to the layout
++    // the draw's own preparation finds it in.
++    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
++    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
++    // SAFETY: an open list; the source is in a copy-source layout in it,
++    // ours is a copy's destination; same size, one level, formats of one
++    // family.
++    unsafe { list.list.CopyResource(&copy, texture) };
++    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
++    list.keep(&copy);
++    // The host copy outlives the title's release of its resource until the
++    // list has run.
++    list.hold(Box::new(host_texture));
++    let mut pending = lock(&HUD_PENDING);
++    pending.push(Copied { id, epoch, target: shown, texture: copy });
++    drop(pending);
++    list.mark_hudless(id);
++    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
++    static ONCE: AtomicBool = AtomicBool::new(false);
++    if !ONCE.swap(true, Ordering::Relaxed) {
++        // SAFETY: a live texture.
++        let desc = unsafe { texture.GetDesc() };
++        tracing::info!(
++            width = desc.Width,
++            height = desc.Height,
++            format = desc.Format.0,
++            pipeline = %pipeline.name,
++            state = %pipeline.state,
++            "frame generation: the colour without the interface is copied in front of the title's \
++             interface composite (first time)"
++        );
++    }
++}
++
++/// One of the four textures the colour without the interface is copied to
++/// (the first of them, from `id` on, that no pending or submitted copy
++/// still names), made like `target` in the swap chain's format; `None` if
++/// `target` is no plain 2D texture of a format that is shown, or all four
++/// are in use.
++fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
++    // SAFETY: a live texture.
++    let desc = unsafe { target.GetDesc() };
++    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        && desc.DepthOrArraySize == 1
++        && desc.MipLevels == 1
++        && desc.SampleDesc.Count == 1;
++    let format = crate::host::swap_format(desc.Format).filter(|_| plain);
++    let Some(format) = format else {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            tracing::warn!(
++                format = desc.Format.0,
++                levels = desc.MipLevels,
++                samples = desc.SampleDesc.Count,
++                "frame generation: the presented texture cannot be copied for the colour without the \
++                 interface; none is tagged (said once)"
++            );
++        }
++        return None;
++    };
++    let size = [desc.Width as u32, desc.Height];
++    let mut slot = lock(&HUD_TEXTURES);
++    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
++        let mut ours = desc;
++        ours.Format = format;
++        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
++        ours.Alignment = 0;
++        let textures = (0..4)
++            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
++            .collect::<Option<Vec<_>>>()?;
++        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
++        *slot = Some(HudlessTextures { size, format: format.0, textures });
++    }
++    let textures = &slot.as_ref()?.textures;
++    // A texture a copy still to be presented names is not written over.
++    let pending = lock(&HUD_PENDING);
++    let submitted = lock(&HUD_SUBMITTED);
++    let busy = |t: &ID3D12Resource| {
++        let at = t.as_raw() as usize;
++        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
++    };
++    for i in 0..4 {
++        let pick = (id as usize + i) % 4;
++        if !busy(&textures[pick]) {
++            return Some(textures[pick].clone());
++        }
++    }
++    drop((pending, submitted));
++    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
++    None
++}
++
++/// A host list that recorded copy `id` of the colour without the interface
++/// is submitted (in submission order, before the present that follows it).
++pub(crate) fn discard(id: u64) {
++    if id != 0 {
++        lock(&HUD_PENDING).retain(|c| c.id != id);
++    }
++}
++
++pub(crate) fn submitted(id: u64) {
++    if id == 0 {
++        return;
++    }
++    let copied = {
++        let mut pending = lock(&HUD_PENDING);
++        let at = pending.iter().position(|c| c.id == id);
++        at.map(|i| pending.swap_remove(i))
++    };
++    if let Some(copied) = copied {
++        let mut submitted = lock(&HUD_SUBMITTED);
++        if submitted.len() >= 8 {
++            submitted.remove(0);
++        }
++        submitted.push(copied);
++    }
++}
++
++/// At a present of host texture `shown`: it is one the title presents
++/// ([`SHOWN`]), and the first copy of it submitted since its last present,
++/// if any, is the frame's colour without the interface. Called for every
++/// present, frame generation or not: a copy is never left for a later
++/// frame's present to take.
++fn take_presented<T>(submitted: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
++    let first = submitted.iter().position(matches).map(|i| submitted.remove(i));
++    submitted.clear();
++    first
++}
++
++#[test]
++fn presented_consumes_only_current_epoch_and_never_reuses_old_copies() {
++    let mut copies = vec![(42, 1), (99, 2), (42, 2), (42, 2)];
++    assert_eq!(take_presented(&mut copies, |c| *c == (42, 2)), Some((42, 2)));
++    assert!(copies.is_empty());
++    assert_eq!(take_presented(&mut copies, |_| true), None);
++}
++
++pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
++    let shown_addr = shown.as_raw() as usize;
++    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
++        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
++    }
++    let mut submitted = lock(&HUD_SUBMITTED);
++    let epoch = crate::dlss::temporal_epoch();
++    let first = take_presented(&mut submitted, |c| c.target == shown_addr && c.epoch == epoch);
++    if first.is_some() {
++        HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
++    } else if wanted() {
++        HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
++    }
++    // Every ten seconds: where the copies stand.
++    static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    let mut report = lock(&REPORT);
++    let now = std::time::Instant::now();
++    if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
++        *report = Some(now);
++        drop(report);
++        let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
++        tracing::debug!(
++            copies = take(HUD_COPIES),
++            tagged = take(HUD_TAGGED),
++            missing = take(HUD_MISSING),
++            composites = take(HUD_COMPOSITES),
++            again = take(HUD_AGAIN),
++            others = take(HUD_OTHERS),
++            busy = take(HUD_BUSY),
++            "frame generation: hudless copies, last ten seconds"
++        );
++    }
++    first.map(|c| c.texture)
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 74f212d..67f8a90 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -56,7 +56,9 @@ pub mod tableslots;
+ pub mod bvh;
+ pub mod dlss;
+ pub mod dlssfg;
++mod fgcar;
+ pub mod framewarp;
++mod hudless;
+ pub mod rr;
+ pub(crate) mod mip_bias;
+ pub mod ffx;
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 66fa01b..7d26ea6 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -968,7 +968,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+         // SAFETY: the title passes one of our lists, and neither records
+         // into it nor submits it during its reset.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+-        list.earlier.clear();
++        for part in list.earlier.drain(..) {
++            crate::hudless::discard(part.host.take_hudless());
++        }
+         list.gate.clear();
+         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index b70aaf0..d492c26 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1354,8 +1354,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+ /// says what it draws to. In one run 382 of the 451 pipelines with a
+ /// variant drew to the two six-target sets, which 6,924 of the listed
+ /// creations do.
++fn no_hold() -> bool {
++    static NO_HOLD: OnceLock<bool> = OnceLock::new();
++    *NO_HOLD.get_or_init(|| {
++        let on = std::env::var("LARP_NO_HOLD")
++            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
++        if on {
++            tracing::info!("pipelines: startup menu input hold disabled (LARP_NO_HOLD=1)");
++        }
++        on
++    })
++}
++
+ fn listed() {
+-    HOLD.store(true, Ordering::Relaxed);
++    if !no_hold() {
++        HOLD.store(true, Ordering::Relaxed);
++    }
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
+         // Before any listed pipeline is queued: those it names with a blob on
+@@ -1388,16 +1402,20 @@ fn listed() {
+                 p.mark_preload_drawn();
+                 drawn_marked += 1;
+             }
+-            queue(&p);
+-            queued += 1;
++            if !no_hold() || drawn_keys.contains(p.key()) {
++                queue(&p);
++                queued += 1;
++            }
+             if variant {
+                 let q = shared(Pending::quad_of(&p));
+                 if drawn_keys.contains(q.key()) {
+                     q.mark_preload_drawn();
+                     drawn_marked += 1;
+                 }
+-                queue(&q);
+-                variants += 1;
++                if !no_hold() || drawn_keys.contains(q.key()) {
++                    queue(&q);
++                    variants += 1;
++                }
+             }
+         }
+         tracing::info!(
+@@ -1457,6 +1475,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
+ /// returns at once; in a first run the title stands on its loading screen
+ /// until the batch is made, the count at the top ([`progress`]).
+ pub fn wait_until_all_made() {
++    if no_hold() {
++        return;
++    }
+     let began = Instant::now();
+     let waiting = WAITING.load(Ordering::Relaxed);
+     feeder();
+@@ -2006,8 +2027,9 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
+ }
+ 
+ fn compilation_pressure(previous: bool, physical: Option<u64>, commit: Option<u64>) -> bool {
+-    let floor = if previous { 3_u64 << 30 } else { 2_u64 << 30 };
+-    physical.is_some_and(|n| n < floor) || commit.is_some_and(|n| n < floor)
++    let commit_floor = if previous { 3_u64 << 30 } else { 2_u64 << 30 };
++    let phys_floor = if previous { 1536_u64 << 20 } else { 1024_u64 << 20 };
++    physical.is_some_and(|n| n < phys_floor) || commit.is_some_and(|n| n < commit_floor)
+ }
+ 
+ fn background_allowed(worker: usize) -> bool {
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index 53c1260..e0405c9 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -1485,12 +1485,10 @@ impl Module {
+                 };
+                 match &inst.op {
+                     Op::Bin(op, a, b) => {
+-                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
++                        // Emit LLVM 3.7 `nsz | arcp` (`0x0c`) on non-position/non-depth f32
+                         // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
+-                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
+-                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
+-                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
+-                        // sign-bit negations strictly IEEE-exact.
++                        // `MUFU.RCP` for `1.0 / x` without assuming `nnan`/`ninf`
++                        // (which breaks NaN/Inf guards on bright cloth/skin shaders).
+                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                         if self.fast_fp
+                             && !strict_fp[i as usize]
+@@ -1498,7 +1496,7 @@ impl Module {
+                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                         {
+-                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
++                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x0c]);
+                         } else {
+                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                         }
+diff --git a/crates/larp-shader/src/emit/interphigh.rs b/crates/larp-shader/src/emit/interphigh.rs
+index 3d282c9..fea7859 100644
+--- a/crates/larp-shader/src/emit/interphigh.rs
++++ b/crates/larp-shader/src/emit/interphigh.rs
+@@ -48,7 +48,7 @@ impl InterpHigh {
+ /// the value when it is none of the known ones (then off).
+ fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
+     let Some(v) = v else {
+-        return (InterpHigh::Live, None);
++        return (InterpHigh::Off, None);
+     };
+     let v = v.trim().to_ascii_lowercase();
+     match v.as_str() {
+@@ -167,8 +167,8 @@ mod tests {
+     use super::{InterpHigh, parse};
+ 
+     #[test]
+-    fn the_switch_parses_with_live_default() {
+-        assert_eq!(parse(None).0, InterpHigh::Live);
++    fn the_switch_parses_with_off_default() {
++        assert_eq!(parse(None).0, InterpHigh::Off);
+         assert_eq!(parse(Some("0")).0, InterpHigh::Off);
+         assert_eq!(parse(Some("off")).0, InterpHigh::Off);
+         assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 0bda64c..1c44e4b 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -338,14 +338,14 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
+             None => v.parse().ok(),
+         });
+     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+-    parsed.map_or(all, |n| n & all)
++    parsed.map_or(bitcode::opt::ALL, |n| n & all)
+ }
+ 
+ #[cfg(test)]
+ #[test]
+-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
+-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
++fn fast_legacy_mul_is_opt_in_by_default_and_can_be_enabled() {
++    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
++    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
+     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
+     assert_eq!(parse_shader_opt(Some("0")), 0);
+@@ -354,9 +354,9 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
+ 
+ #[cfg(test)]
+ #[test]
+-fn fast_fp_is_on_by_default_and_can_be_disabled() {
+-    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
+-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
++fn fast_fp_is_opt_in_by_default_and_can_be_enabled() {
++    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
++    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
+     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
+     assert_eq!(parse_shader_opt(Some("0")), 0);

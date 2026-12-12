@@ -1,0 +1,128 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3420,6 +3420,8 @@
+         if same {
+             return;
+         }
++        // Deferred draws still reference the old render targets.
++        list.flush_mesh_emu();
+         self.target_views.clear();
+         for &h in handles {
+             match crate::descriptor::rtv_record(h) {
+@@ -3485,6 +3487,7 @@
+         }
+         self.depth = 0;
+         self.depth_state = DEPTH_WRITE;
++        self.depth_shadow_meta = (0, 0, 0);
+         let mut gb_depth_fmt = 0u32;
+         let dsv = self.depth_view.and_then(|record| {
+             let texture = crate::resource::host_resource(record.resource)?;
+@@ -3492,6 +3495,18 @@
+             let dd = record.depth_desc();
+             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+             self.depth_state = depth_state(texture, dd.as_ref());
++            if self.targets.is_empty() {
++                // SAFETY: live host texture.
++                let td = unsafe { texture.GetDesc() };
++                let first_slice = dd
++                    .as_ref()
++                    .filter(|d| {
++                        d.ViewDimension
++                            == windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY
++                    })
++                    .map_or(0, |d| unsafe { d.Anonymous.Texture2DArray.FirstArraySlice });
++                self.depth_shadow_meta = (td.Width as u32, td.Height, first_slice);
++            }
+             #[cfg(feature = "diagnostics")]
+             crate::capture::note_target(record.resource);
+             Some(host.dsv(texture, dd.as_ref()))
+@@ -3539,7 +3554,9 @@
+         }
+         self.viewports.clear();
+         self.viewports.extend_from_slice(viewports);
+-        if !self.pending_replay {
++        if !self.pending_replay
++            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
++        {
+             crate::draw::viewports(list, viewports);
+         }
+     }
+@@ -3550,7 +3567,9 @@
+         }
+         self.scissors.clear();
+         self.scissors.extend_from_slice(rects);
+-        if !self.pending_replay {
++        if !self.pending_replay
++            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Scissors(rects.to_vec()))
++        {
+             crate::draw::scissors(list, rects);
+         }
+     }
+@@ -3561,7 +3580,9 @@
+             return;
+         }
+         self.blend = Some(next);
+-        if !self.pending_replay {
++        if !self.pending_replay
++            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::BlendFactor(Some(next)))
++        {
+             crate::draw::blend_factor(list, Some(&next));
+         }
+     }
+@@ -3571,7 +3592,9 @@
+             return;
+         }
+         self.stencil = Some(reference);
+-        if !self.pending_replay {
++        if !self.pending_replay
++            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::StencilRef(reference))
++        {
+             crate::draw::stencil_ref(list, reference);
+         }
+     }
+@@ -3582,7 +3605,9 @@
+             return;
+         }
+         self.depth_bounds = Some(next);
+-        if !self.pending_replay {
++        if !self.pending_replay
++            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::DepthBounds(min, max))
++        {
+             crate::draw::depth_bounds(list, min, max);
+         }
+     }
+@@ -6125,8 +6150,8 @@
+         if list.pass_state_left() {
+             list.flush_mesh_emu();
+             self.mark_replay_needed(true);
+-            self.flush_replay(list);
+-        }
++        }
++        self.flush_replay(list);
+         if self.host_heaps != self.heaps {
+             list.flush_mesh_emu();
+             let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -1548,15 +1548,17 @@
+             GRAPHICS_CONSTANTS => {
+                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+             }
++            // Mesh batches snapshot their root bindings. As in the direct
++            // recording path, changing a binding does not submit pending draws.
+             TABLE => {
+                 let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                 let (handle, layout) = (w[1], noted.then_some(w[2]));
+-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
++                with_state_mesh_emu(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+             }
+             ROOT_VIEW => {
+                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                 let (address, size) = (w[1], w[2]);
+-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
++                with_state_mesh_emu(list, |_, s| s.set_view(compute, slot, address, size));
+             }
+             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+             VERTEX_BUFFERS => {
