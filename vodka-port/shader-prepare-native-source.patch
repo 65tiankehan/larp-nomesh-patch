@@ -8,7 +8,7 @@ diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
 -    larp_hle::modules::d3d12x::prepare_host_for_cache();
 -    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
 +    let runtime = larp_gpu::pipeline::offline_host().map_err(anyhow::Error::msg)?;
-+    let device = pipelines.then(|| (runtime, host::stub_ps()));
++    let device = pipelines.then(|| (Host { device: runtime }, host::stub_ps()));
  
      println!("cache_dir    {}", cache_dir.display());
      println!(
@@ -74,10 +74,10 @@ diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
      make::wait_until_all_made();
  }
  
-+pub fn offline_host() -> Result<larp_shader::emit::host::Host, String> {
++pub fn offline_host() -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Device, String> {
 +    let host = crate::host::host().ok_or("no runtime D3D12 device")?;
 +    crate::descriptor::host::probe_view_limit();
-+    Ok(larp_shader::emit::host::Host { device: host.device.clone() })
++    Ok(host.device.clone())
 +}
 +
 +pub fn warm_mesh_compute(shader: &larp_shader::emit::HostShader) -> Result<(), String> {
@@ -547,3 +547,16 @@ diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline
                      }
                      return None;
                  }
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -36,6 +36,9 @@
+ blake3.workspace = true
+ cc = "1"
+ 
++[dev-dependencies]
++larp-shader = { workspace = true, features = ["host"] }
++
+ [features]
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
