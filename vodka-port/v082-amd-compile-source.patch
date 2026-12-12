@@ -320,7 +320,7 @@ index dfa119e..4052f65 100644
          assert_eq!(hold_workers_for(16, Some(63)), 16);
 diff --git a/crates/larp-gpu/src/pipeline/make/compiler_guard.rs b/crates/larp-gpu/src/pipeline/make/compiler_guard.rs
 new file mode 100644
-index 0000000..458ce90
+index 0000000..7059c45
 --- /dev/null
 +++ b/crates/larp-gpu/src/pipeline/make/compiler_guard.rs
 @@ -0,0 +1,453 @@
@@ -400,7 +400,7 @@ index 0000000..458ce90
 +    GUARD.get().and_then(Option::as_ref)
 +}
 +
-+pub(super) fn active() -> bool {
++pub(in crate::pipeline) fn active() -> bool {
 +    guard().is_some()
 +}
 +
