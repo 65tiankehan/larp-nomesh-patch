@@ -11,24 +11,36 @@ Vodka NoMesh translates mesh shader work into compute and raster passes for Dire
 
 > **v0.7.1 was withdrawn** after reports of crashes and rendering regressions. I released it without enough gameplay testing, and I’m sorry for the time you spent troubleshooting. Please keep your saves and shader cache when changing versions.
 
-## Known issues — help wanted
+## Current status — v0.8.5
 
-Reports from v0.8.3 and v0.8.4 remain open until confirmed on the affected hardware.
+The latest public build is playable on several Pascal and RDNA1 systems, but compatibility and performance are not uniform. Keep a working older build as a fallback. The following status reflects community testing, not a claim that every GPU has been fixed.
 
-| Priority | Issue | Current status |
+### Confirmed progress
+
+- **RDNA1 outdoor lighting:** close-range direct sunlight and shadows were restored in the tested RX 5700 XT scenes ([#91](https://github.com/cgz12345/larp-nomesh-patch/issues/91#issuecomment-7672072803)); an RX 5600 XT user also reports improved lighting ([#76](https://github.com/cgz12345/larp-nomesh-patch/issues/76)). This is substantial progress, not confirmation that every AMD lighting defect is gone.
+- **Pascal:** GTX 1070 users report improved FPS and input latency in v0.8.5, although stutter, flickering and crashes remain ([#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18), [#79](https://github.com/cgz12345/larp-nomesh-patch/issues/79)).
+- **Map and phone rendering:** the purple map triangle/topology regression was fixed in v0.8.4 ([#77](https://github.com/cgz12345/larp-nomesh-patch/pull/77)). A GTX 1080 Ti tester reports working phone, map and indoor lighting in v0.8.4 ([#103](https://github.com/cgz12345/larp-nomesh-patch/issues/103)); remaining phone defects should be reported as specific rendering artifacts, not automatically attributed to the original black-screen issue.
+- **Low-VRAM allocation:** v0.8.4 introduced the capacity-based Shadow Slabs default after a GTX 1060 6 GB report ([#85](https://github.com/cgz12345/larp-nomesh-patch/issues/85)). v0.8.5 adds further memory-budget management and telemetry; long-session behavior still needs work.
+
+### Open problems — help wanted
+
+| Priority | Problem | Evidence / status |
 | --- | --- | --- |
-| **Highest** | AMD RDNA1 (RX 5600 XT / 5700 / 5700 XT): missing lighting and shadows, black or flat grey surfaces | Under investigation. [#73](https://github.com/cgz12345/larp-nomesh-patch/issues/73), [#91](https://github.com/cgz12345/larp-nomesh-patch/issues/91). Some players report improved stability over LARP but worse lighting. The root cause has not been confirmed. |
-| High | GPU hangs or crashes on older cards | Keep AMD shader compatibility defaults. A test narrowing the `LARP_NO_LIVE_QUADS` workaround caused device removal on an RX 5700; that test has been withdrawn. [Test report](https://github.com/cgz12345/larp-nomesh-patch/issues/73#issuecomment-7666544782). |
-| High | Indoor reflections, overexposed specular surfaces and phone-screen rendering artifacts | GTX 1060 workaround verified by [#78](https://github.com/cgz12345/larp-nomesh-patch/issues/78#issuecomment-7666647988); AMD remains unresolved. See the GTX-only instructions below. |
-| Medium | Slow texture/object streaming, VRAM pressure and stutter on older GPUs | [#79](https://github.com/cgz12345/larp-nomesh-patch/issues/79), [#85](https://github.com/cgz12345/larp-nomesh-patch/issues/85). v0.8.4 includes a low-VRAM shadow allocation fix; further improvements are needed. |
+| **P0** | GPU hangs, device removal and long-session crashes (especially GTX 10-series) | GTX 1070 v0.8.5 logs show repeated `0x887A0006` hangs, unfinished submissions and queue waits, even with reported dedicated-memory usage below budget. A later watchdog/CPU exception also follows a prolonged GPU wait. Investigate command validity, fence ordering and resource lifetime rather than assuming an out-of-memory crash. [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18), [#92](https://github.com/cgz12345/larp-nomesh-patch/issues/92). |
+| **P0** | RDNA1 progressive FPS degradation, stutter and memory pressure | A 59-minute RX 5700 XT v0.8.5 session shows rising GPU waits, VRAM above its DXGI budget and near-exhausted system commit. The root cause (residency, resource retirement, system commit, or other overhead) is not yet established. [#101](https://github.com/cgz12345/larp-nomesh-patch/issues/101). |
+| **P1** | Intermittent geometry/texture flicker and disappearing objects | GTX 1070 reports flicker with native rendering and with upscalers; RX 5700 XT reports intermittent missing sections of a yacht model. Mesh/indirect execution, aliasing and synchronization need investigation. [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18). |
+| **P1** | Remaining lighting, shadows and reflections | RDNA1 sunlight is substantially improved, but indoor speckled/over-bright surfaces, camera-dependent artifacts and shadow-edge defects still need work. Some artifacts occur at native resolution with FG and SR disabled. [#91](https://github.com/cgz12345/larp-nomesh-patch/issues/91), [#98](https://github.com/cgz12345/larp-nomesh-patch/issues/98), [#73](https://github.com/cgz12345/larp-nomesh-patch/issues/73). |
+| **P1** | Late texture/geometry streaming, cutscene loading and intermittent missing assets | GTX 1070 and GTX 1060 reports persist, even when some other visual or memory issues have improved. [#79](https://github.com/cgz12345/larp-nomesh-patch/issues/79), [#85](https://github.com/cgz12345/larp-nomesh-patch/issues/85). |
+| **P1** | Support for older AMD Polaris and Vega GPUs | RX 570 reaches rendering but reports shadow-copy desynchronization/device hangs; Vega 64 has loading-stage hangs. Stable gameplay is not confirmed. RX 470/480/570/580/590, Vega 56/64 and Radeon VII testers and developers are especially welcome. [#97](https://github.com/cgz12345/larp-nomesh-patch/issues/97), [#95](https://github.com/cgz12345/larp-nomesh-patch/issues/95). |
+| **P2** | Shader compilation, F10/input, and third-party launcher integration | Some startup failures are build/launcher-specific (e.g. obsolete `--lang` argument in Launcher VI for v0.8.4); input-lock fixes need hardware confirmation. [#58](https://github.com/cgz12345/larp-nomesh-patch/issues/58), [#96](https://github.com/cgz12345/larp-nomesh-patch/issues/96), [#104](https://github.com/cgz12345/larp-nomesh-patch/issues/104). |
 
-**Already addressed:** the purple map triangle/topology regression was fixed in v0.8.4 by [#77](https://github.com/cgz12345/larp-nomesh-patch/pull/77). Please report a recurrence only with the exact version and scene.
+**AMD players:** keep the default shader compatibility settings. The earlier test relaxing `LARP_NO_LIVE_QUADS` caused immediate device removal on an RX 5700 and was withdrawn. Please do not use the NVIDIA-only workaround below on AMD.
 
-**AMD players:** please keep default shader compatibility settings. Do not repeat the withdrawn PowerShell test. If you encounter a problem during ordinary gameplay, a screenshot, GPU/driver, version and launcher log are enough; there is no need to compile or perform repeated tests.
+Material-specific defects may originate in upstream Vodka/LARP or the title; reports and code contributions that isolate the responsible pass are particularly helpful.
 
 ### GTX 1060: indoor lighting and phone-screen workaround (v0.8.4)
 
-Thanks to [@realmalikov](https://github.com/realmalikov), who confirmed that this setting fixed the overblown reflections, indoor glare and pixelated phone screen on a **GTX 1060 6 GB** in [#78](https://github.com/cgz12345/larp-nomesh-patch/issues/78#issuecomment-7666647988).
+Thanks to [@realmalikov](https://github.com/realmalikov), who confirmed that this setting fixed the overblown reflections, indoor glare and pixelated phone screen on a **GTX 1060 6 GB** (with remaining phone brightness/visibility issues in some locations) in [#78](https://github.com/cgz12345/larp-nomesh-patch/issues/78#issuecomment-7666647988).
 
 **NVIDIA Pascal only; confirmed on GTX 1060. Do NOT use this on AMD.** An RX 5700 crashed with device removal when using the same setting ([#73 test result](https://github.com/cgz12345/larp-nomesh-patch/issues/73#issuecomment-7666544782)). Other NVIDIA models are not yet verified.
 
@@ -45,38 +57,36 @@ This is a temporary, session-only workaround, not a new release. To undo it, clo
 
 Use [the tagged source](https://github.com/cgz12345/larp-nomesh-patch/tree/v0.8.5) for this build. Follow its **Build from source** section. The Windows package includes matching shader replacements. Keep AMD shader defaults. If lighting or performance regresses, please include the same location, settings, base FPS and a redacted log in your report. Long-session stability and RDNA 1 visuals still need confirmation.
 
-## ❤️ Contributors wanted — PRs are welcome!
+## ❤️ Contributors wanted — help us fix the hard problems
 
-**Let's make older GPUs playable together!** I'm building this with AI and currently only have a Tesla V100 for testing. Anyone is welcome to send a PR, whether you write the code yourself or use AI. Every little improvement counts.
+**Let's make older GPUs playable together!** I currently only have a Tesla V100 16 GB for local GPU testing. Community testing and focused code contributions on AMD and older NVIDIA hardware are especially valuable. Small PRs are welcome, including AI-assisted work, with honest test results.
 
 [**Find an issue to work on**](https://github.com/cgz12345/larp-nomesh-patch/issues) · [**Fork this project**](https://github.com/cgz12345/larp-nomesh-patch/fork) · [**Open a pull request**](https://github.com/cgz12345/larp-nomesh-patch/compare) · [Build from source](#build-from-source)
 
-### Can you help with AMD lighting?
+### Code we need most
 
-I don't have an AMD card myself, so any help with the [RDNA1 lighting issue](https://github.com/cgz12345/larp-nomesh-patch/issues/73) would be really appreciated! Feel free to try fixing it yourself or with your AI assistant and send a PR. Even a small fix or a useful idea helps.
+| Priority | Code area | What a useful PR could do |
+| --- | --- | --- |
+| **P0** | D3D12 GPU execution and synchronization | Fix fence dependencies between graphics, compute and copy queues; audit submission retirement, retained resources, UAV/alias/legacy barriers, and waits that proceed before their prerequisites are satisfied. Add regression tests for the demonstrated failure, not just blanket synchronization. |
+| **P0** | Long-session memory and residency | Investigate pool reclamation, alias lifetimes, texture paging, descriptor retirement, process commit growth and VRAM budget enforcement. Add telemetry that separates live allocations, reusable slack and pending retirement. Compare the same scene after prolonged traversal and after restarting. |
+| **P1** | Mesh emulation / ExecuteIndirect | Validate GPU-generated arguments, count buffers, offsets, scratch-buffer ownership and transitions. Diagnose dropped indirect draws and intermittent missing geometry. A safe fix must preserve geometry, ordering and performance. |
+| **P1** | AMD RDNA1 shader translation / rendering | Reproduce indoor temporal speckling and remaining shadow/reflection defects; isolate shader hashes/passes, quad/derivative correctness and temporal history behavior at native resolution. Preserve the v0.8.5 sunlight recovery and existing AMD stability workarounds. |
+| **P1** | Texture streaming and descriptor compatibility | Investigate delayed geometry/texture availability, cutscene population, mapping invalid descriptors to null, and descriptor capacity/reuse. Avoid reducing streaming budgets blindly: smaller pools can worsen missing assets. |
+| **P1** | Polaris, Vega and older NVIDIA compatibility | Bring up RX 470/480/570/580/590, Vega 56/64 and Radeon VII where feasible. Investigate GPU capabilities, shader wave behavior, legacy barriers, no-ray-tracing/barycentrics paths and driver-specific failures. Include GPU/driver and logs even if the card never enters the world. |
+| **P2** | Performance, SR/FG and frame pacing | Profile base FPS, 1% lows, command preparation, pipeline compilation and GPU execution; improve translation and batching without reducing correctness. Investigate XeSS/FSR history, motion vectors, ghosting and stutter only after isolating native rendering. |
+| **P2** | Infrastructure and diagnostics | Improve crash diagnostics/DRED, shader and pipeline regression tests, build/launcher compatibility and reproducible benchmarks. Documentation and minimal test harnesses are welcome. |
 
-The next version is being developed on [`vodka-performance-dev`](https://github.com/cgz12345/larp-nomesh-patch/tree/vodka-performance-dev). You can find the [investigation notes](https://github.com/cgz12345/larp-nomesh-patch/blob/vodka-performance-dev/docs/rdna1-lighting-followup.md) here. No coding experience? That's fine too — just playing and sharing feedback helps a lot.
-
-### Things we could use help with
-
-| Area | Contributions we especially need |
-| --- | --- |
-| AMD & older NVIDIA GPUs | RX 5600/5700 XT and GTX 10-series compatibility, device hangs, crashes and long-session stability |
-| Even older GPUs | Help bring support to AMD Polaris (RX 470/480/570/580/590), Vega (RX Vega 56/64 and Radeon VII), and other older GPUs where technically feasible. Hardware testing and compatibility patches are especially welcome. |
-| Rendering correctness | RDNA1 lighting/shadows, rendering anomalies, reflections and missing geometry |
-| Performance | CPU/GPU profiling, shader translation, memory management, stutter and 1% lows |
-| Upscaling & frame generation | XeSS/FSR compatibility, ghosting and frame pacing |
-| First-time contributors | Reproduction scripts, regression tests, build fixes and better documentation |
+For the AMD lighting investigation, see [the development notes](https://github.com/cgz12345/larp-nomesh-patch/blob/vodka-performance-dev/docs/rdna1-lighting-followup.md). The work is no longer limited to missing sunlight: stability, long-session performance and flickering/missing geometry now deserve at least as much attention.
 
 ### Your first PR
 
-1. Fork the repository and create a branch from `vodka-performance-dev` for the new integration, `vodka-patch` for the public replay path, or `larp-patch` for LARP-specific changes.
-2. Pick an open issue, investigate it, and make a focused change. For Vodka, keep the reproducible changes in `vodka-port/` and the integration tooling rather than committing the generated source tree.
-3. Open a PR, link the issue, explain the suspected cause and what you changed. Include your GPU, driver, before/after results and what you have or have not tested.
+1. Fork the repository and branch from [`vodka-performance-dev`](https://github.com/cgz12345/larp-nomesh-patch/tree/vodka-performance-dev) for the next Vodka integration, `vodka-patch` for the public replay path, or `larp-patch` for LARP-specific changes.
+2. Pick an issue and keep the change focused. For Vodka, submit reproducible patches in `vodka-port/` and integration tooling, not the generated source tree. Clearly distinguish upstream fixes from NoMesh-specific changes.
+3. Link the issue, explain the root-cause evidence and code change, and include GPU/driver, exact build, reproduction steps and available before/after results. For performance changes, use the same scene/settings with frame generation off and a warmed cache; report base FPS and frame times. Report compile-only or untested work honestly.
 
-**Small PRs are welcome!** You don't need to fix everything. Feel free to use Codex, Claude Code, Cursor or any other AI tool. Just tell us what you changed and whether you were able to test it. Thanks for helping!
+Non-coding contributors are just as welcome: screenshots/videos from the same scene, redacted launcher logs, GPU model and driver, settings, base FPS, and time to crash can help us isolate defects. No need to repeatedly test an unstable configuration.
 
-For a starting point, see [AGENTS.md](AGENTS.md) and the [build instructions](#build-from-source). Submit source changes only, not game binaries, assets or compiled shader caches. Contributions will be reviewed, and accepted work will be credited to its authors.
+See [AGENTS.md](AGENTS.md) and the [build instructions](#build-from-source). Submit source changes only, not game binaries, assets or compiled shader caches. Accepted work will be credited to its authors. AI-assisted PRs are welcome, but avoid unverified claims, broad experimental changes and unnecessary performance regressions.
 
 ## First launch
 
@@ -133,8 +143,8 @@ To verify XeSS 2×, compare presents per second with pictures shown in the log d
 | GPU | Evidence and limits |
 | --- | --- |
 | NVIDIA Volta | Local V100 gameplay confirmed XeSS 2× output. |
-| NVIDIA Pascal | GTX 10-series users have reported lighting artifacts and GPU hangs on earlier builds. [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18) · [#48](https://github.com/cgz12345/larp-nomesh-patch/issues/48) |
-| AMD RDNA 1 | Some RX 5600/5700 XT users have entered and played the world; lighting/shadow loss and stability remain under investigation. [#73](https://github.com/cgz12345/larp-nomesh-patch/issues/73) · [#91](https://github.com/cgz12345/larp-nomesh-patch/issues/91) |
+| NVIDIA Pascal | GTX 10-series users report successful gameplay and improved performance, but intermittent flicker, stutter and GPU hangs persist in v0.8.5. [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18) · [#48](https://github.com/cgz12345/larp-nomesh-patch/issues/48) |
+| AMD RDNA 1 | RX 5600 XT / 5700 XT users report improved lighting in v0.8.5; remaining visual artifacts, long-session FPS degradation and stability are under investigation. [#73](https://github.com/cgz12345/larp-nomesh-patch/issues/73) · [#91](https://github.com/cgz12345/larp-nomesh-patch/issues/91) |
 
 XeSS frame generation depends on the GPU and driver. Intel recommends Radeon RX 6000 or newer for AMD systems. [Intel XeSS hardware guidance](https://www.intel.com/content/www/us/en/developer/topic-technology/gamedev/xess.html)
 
